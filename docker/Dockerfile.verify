@@ -14,7 +14,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 RUN rustup target add thumbv7em-none-eabihf riscv32imac-unknown-none-elf \
-    && rustup component add clippy rustfmt
+    && rustup component add clippy rustfmt \
+    && rustup toolchain install 1.100.1 --profile minimal --no-self-update
 
 RUN cargo install --locked kani-verifier --version "${KANI_VERSION}" \
     && cargo kani setup

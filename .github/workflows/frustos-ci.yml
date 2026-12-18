@@ -63,9 +63,17 @@ jobs:
         with:
           kani-version: "0.61.0"
           args: "--features kani --default-unwind 16"
+
+  verus-nightly:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Run Verus invariant proofs
         run: |
           VERUS_VERSION="0.2026.12.13.c2ee748"
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
           curl -fsSL "https://github.com/verus-lang/verus/releases/download/release/${VERUS_VERSION}/verus-${VERUS_VERSION}-x86-linux.zip" -o /tmp/verus.zip
           unzip -q /tmp/verus.zip -d /tmp/verus
           /tmp/verus/verus-x86-linux/verus verus/kernel_invariants.rs
