@@ -65,7 +65,7 @@ jobs:
           args: "--features kani --default-unwind 16"
       - name: Run Verus invariant proofs
         run: |
-          VERUS_VERSION="0.2025.04.12.71e153e"
+          VERUS_VERSION="0.2026.12.13.c2ee748"
           curl -fsSL "https://github.com/verus-lang/verus/releases/download/release/${VERUS_VERSION}/verus-${VERUS_VERSION}-x86-linux.zip" -o /tmp/verus.zip
           unzip -q /tmp/verus.zip -d /tmp/verus
           /tmp/verus/verus-x86-linux/verus verus/kernel_invariants.rs

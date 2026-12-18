@@ -54,9 +54,12 @@ pub proof fn lemma_ring_push_preserves_invariant(head: nat, tail: nat, len: nat,
     ensures
         valid_ring(head, ((tail + 1) % cap), len + 1, cap),
 {
-    let next_tail = (tail + 1) % cap;
-    assert((head + len + 1) % cap == (((head + len) % cap) + 1) % cap) by (nonlinear_arith)
-        requires cap >= 1;
+    let s = (head + len) as int;
+    let m = cap as int;
+    vstd::arithmetic::div_mod::lemma_mod_bound((tail + 1) as int, m);
+    vstd::arithmetic::div_mod::lemma_add_mod_noop(s, 1int, m);
+    vstd::arithmetic::div_mod::lemma_add_mod_noop(tail as int, 1int, m);
+    vstd::arithmetic::div_mod::lemma_mod_twice(s, m);
 }
 
 pub proof fn lemma_ring_pop_preserves_invariant(head: nat, tail: nat, len: nat, cap: nat)
@@ -66,9 +69,11 @@ pub proof fn lemma_ring_pop_preserves_invariant(head: nat, tail: nat, len: nat, 
     ensures
         valid_ring(((head + 1) % cap), tail, (len - 1) as nat, cap),
 {
-    let next_head = (head + 1) % cap;
-    assert(((next_head + (len - 1)) % cap) == ((head + len) % cap)) by (nonlinear_arith)
-        requires cap >= 1, len >= 1, next_head == (head + 1) % cap;
+    let m = cap as int;
+    vstd::arithmetic::div_mod::lemma_mod_bound((head + 1) as int, m);
+    vstd::arithmetic::div_mod::lemma_add_mod_noop((head + 1) as int, (len - 1) as int, m);
+    vstd::arithmetic::div_mod::lemma_mod_twice((head + 1) as int, m);
+    vstd::arithmetic::div_mod::lemma_small_mod((len - 1) as nat, cap);
 }
 
 pub proof fn lemma_heap_split_conserves_words(
@@ -86,5 +91,7 @@ pub proof fn lemma_heap_split_conserves_words(
         (block_offset + alloc_len) + (block_len - alloc_len) == block_offset + block_len,
 {
 }
+
+pub fn main() {}
 
 } // verus!
