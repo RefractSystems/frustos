@@ -74,8 +74,40 @@ void vTaskEnterCritical(void);
 void vTaskExitCritical(void);
 void vPortYield(void);
 
+typedef enum {
+  eRunning = 0,
+  eReady,
+  eBlocked,
+  eSuspended,
+  eDeleted,
+  eInvalid
+} eTaskState;
+
+void vTaskSuspendAll(void);
+BaseType_t xTaskResumeAll(void);
+TaskHandle_t xTaskGetCurrentTaskHandle(void);
+BaseType_t xTaskGetSchedulerState(void);
+UBaseType_t uxTaskPriorityGet(TaskHandle_t xTask);
+UBaseType_t uxTaskPriorityGetFromISR(TaskHandle_t xTask);
+void vTaskPrioritySet(TaskHandle_t xTask, UBaseType_t uxNewPriority);
+eTaskState eTaskGetState(TaskHandle_t xTask);
+const char *pcTaskGetName(TaskHandle_t xTaskToQuery);
+UBaseType_t uxTaskGetNumberOfTasks(void);
+TickType_t xTaskGetTickCountFromISR(void);
+BaseType_t xTaskAbortDelay(TaskHandle_t xTask);
+BaseType_t xTaskResumeFromISR(TaskHandle_t xTaskToResume);
+UBaseType_t vPortSetInterruptMaskFromISR(void);
+void vPortClearInterruptMaskFromISR(UBaseType_t uxNewMaskValue);
+
+#define taskSCHEDULER_SUSPENDED ((BaseType_t)0)
+#define taskSCHEDULER_NOT_STARTED ((BaseType_t)1)
+#define taskSCHEDULER_RUNNING ((BaseType_t)2)
+
 #define taskENTER_CRITICAL() vTaskEnterCritical()
 #define taskEXIT_CRITICAL() vTaskExitCritical()
+#define taskENTER_CRITICAL_FROM_ISR() vPortSetInterruptMaskFromISR()
+#define taskEXIT_CRITICAL_FROM_ISR(uxSavedInterruptStatus)                     \
+  vPortClearInterruptMaskFromISR(uxSavedInterruptStatus)
 #if defined(__riscv)
 #define taskYIELD() __asm__ __volatile__("ecall" ::: "memory")
 #else

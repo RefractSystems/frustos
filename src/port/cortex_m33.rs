@@ -21,24 +21,30 @@ const SYST_CVR: *mut u32 = 0xE000_E018 as *mut u32;
 
 const PENDSVSET_BIT: u32 = 1 << 28;
 const USGFAULTENA_BIT: u32 = 1 << 18;
-const INITIAL_XPSR: u32 = 0x0100_0000;
-const INITIAL_EXC_RETURN: u32 = 0xFFFF_FFFD;
 /// `configMAX_SYSCALL_INTERRUPT_PRIORITY` (`5 << (8 - 3)` = `0xA0`).
 const MAX_SYSCALL_BASEPRI: u32 = 0xA0;
 /// 64 MHz / 1000 Hz - 1 = 63999 (default when `vPortConfigureSysTick` is not called).
 const SYSTICK_RELOAD_1MS: u32 = 63_999;
-const SYSTICK_MAX_RELOAD: u32 = 0x00FF_FFFF;
 
 static SYSTICK_RELOAD: AtomicU32 = AtomicU32::new(SYSTICK_RELOAD_1MS);
 
 /// Configures the Cortex-M33 `SysTick` reload value for `cpu_hz` and `tick_hz`.
 #[unsafe(no_mangle)]
 pub extern "C" fn vPortConfigureSysTick(cpu_hz: u32, tick_hz: u32) {
-    if cpu_hz == 0 || tick_hz == 0 || cpu_hz < tick_hz {
-        return;
+    if let Some(reload) = super::frames::systick_reload_value(cpu_hz, tick_hz) {
+        SYSTICK_RELOAD.store(reload, Ordering::Release);
     }
-    let reload = (cpu_hz / tick_hz).saturating_sub(1).min(SYSTICK_MAX_RELOAD);
-    SYSTICK_RELOAD.store(reload, Ordering::Release);
+}
+
+/// Returns `true` when executing inside an ARM exception/interrupt handler (`IPSR != 0`).
+#[must_use]
+pub fn is_inside_interrupt() -> bool {
+    let ipsr: u32;
+    // SAFETY: Reading IPSR is a side-effect-free register read.
+    unsafe {
+        core::arch::asm!("mrs {}, ipsr", out(reg) ipsr, options(nomem, nostack, preserves_flags));
+    }
+    (ipsr & 0x1FF) != 0
 }
 
 /// Pointer to the current task's `TaskControlBlock::stack_ptr` field.
@@ -66,27 +72,9 @@ extern "C" fn task_exit_trap() -> ! {
 /// Returns the initial `pxTopOfStack` address (pointing to `r4`).
 #[must_use]
 pub fn init_task_stack(stack_top_addr: usize, entry: usize, arg: usize) -> usize {
-    let mut sp = stack_top_addr & !0x7;
-
-    let words: [u32; 17] = [
-        0,                                           // r4
-        0,                                           // r5
-        0,                                           // r6
-        0,                                           // r7
-        0,                                           // r8
-        0,                                           // r9
-        0,                                           // r10
-        0,                                           // r11
-        INITIAL_EXC_RETURN,                          // EXC_RETURN (Thread mode, PSP, no FPU)
-        arg as u32,                                  // r0
-        0,                                           // r1
-        0,                                           // r2
-        0,                                           // r3
-        0,                                           // r12
-        task_exit_trap as *const () as usize as u32, // lr
-        (entry & !1) as u32,                         // pc
-        INITIAL_XPSR,                                // xPSR
-    ];
+    let mut sp = super::frames::align_stack_top_8(stack_top_addr);
+    let words =
+        super::frames::build_cm4_cm33_frame(entry, arg, task_exit_trap as *const () as usize);
 
     sp = sp.saturating_sub(words.len() * 4);
     let dst = sp as *mut u32;

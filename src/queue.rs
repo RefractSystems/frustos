@@ -62,6 +62,7 @@ pub struct QueueSlot {
     pub wait_send: IndexList,
     pub wait_recv: IndexList,
     pub mutex_holder: Option<usize>,
+    pub recursive_count: u32,
 }
 
 impl QueueSlot {
@@ -81,6 +82,7 @@ impl QueueSlot {
             wait_send: IndexList::new(),
             wait_recv: IndexList::new(),
             mutex_holder: None,
+            recursive_count: 0,
         }
     }
 }
@@ -131,9 +133,9 @@ impl IsrToken {
 /// called with `&IsrToken`:
 ///
 /// ```compile_fail
-/// use frustos::kernel::KernelState;
-/// use frustos::queue::{IsrToken, QueueRef};
-/// use frustos::types::PORT_MAX_DELAY;
+/// use freertos_rs::kernel::KernelState;
+/// use freertos_rs::queue::{IsrToken, QueueRef};
+/// use freertos_rs::types::PORT_MAX_DELAY;
 ///
 /// let mut k = KernelState::new();
 /// let h = k.create_queue(4, 4).expect("queue");

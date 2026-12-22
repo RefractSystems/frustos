@@ -24,6 +24,15 @@ EventBits_t xEventGroupSync(EventGroupHandle_t xEventGroup,
                             const EventBits_t uxBitsToSet,
                             const EventBits_t uxBitsToWaitFor,
                             TickType_t xTicksToWait);
+EventBits_t xEventGroupGetBitsFromISR(EventGroupHandle_t xEventGroup);
+BaseType_t xEventGroupSetBitsFromISR(EventGroupHandle_t xEventGroup,
+                                     const EventBits_t uxBitsToSet,
+                                     BaseType_t *pxHigherPriorityTaskWoken);
+BaseType_t xEventGroupClearBitsFromISR(EventGroupHandle_t xEventGroup,
+                                       const EventBits_t uxBitsToClear);
+void vEventGroupDelete(EventGroupHandle_t xEventGroup);
+
+#define xEventGroupGetBits(xEventGroup) xEventGroupClearBits((xEventGroup), 0)
 
 #ifdef __cplusplus
 }

@@ -50,9 +50,27 @@ typedef struct xSTATIC_EVENT_GROUP {
   uint32_t opaque[8];
 } __attribute__((aligned(8))) StaticEventGroup_t;
 
+typedef struct HeapStats {
+  size_t xAvailableHeapSpaceInBytes;
+  size_t xSizeOfLargestFreeBlockInBytes;
+  size_t xSizeOfSmallestFreeBlockInBytes;
+  size_t xNumberOfFreeBlocks;
+  size_t xMinimumEverFreeBytesRemaining;
+  size_t xNumberOfSuccessfulAllocations;
+  size_t xNumberOfSuccessfulFrees;
+} HeapStats_t;
+
+typedef struct HeapRegion {
+  uint8_t *pucStartAddress;
+  size_t xSizeInBytes;
+} HeapRegion_t;
+
 void *pvPortMalloc(size_t xWantedSize);
 void vPortFree(void *pv);
 size_t xPortGetFreeHeapSize(void);
+size_t xPortGetMinimumEverFreeHeapSize(void);
+void vPortGetHeapStats(HeapStats_t *pxHeapStats);
+void vPortDefineHeapRegions(const HeapRegion_t *pxHeapRegions);
 void vApplicationMallocFailedHook(void);
 void vPortConfigureSysTick(uint32_t cpu_hz, uint32_t tick_hz);
 

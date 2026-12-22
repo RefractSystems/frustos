@@ -8,15 +8,19 @@
 /* GD32W515 peripheral bases (SVD-derived). */
 #define RCU_BASE 0x40023800u
 #define RCU_AHB1EN (RCU_BASE + 0x30u)
+#define RCU_APB1EN (RCU_BASE + 0x40u)
 #define RCU_APB2EN (RCU_BASE + 0x44u)
 
 #define USART0_BASE 0x40004800u
 #define USART0_CTL0 (USART0_BASE + 0x00u)
+#define USART0_BAUD (USART0_BASE + 0x0Cu)
 #define USART0_TDATA (USART0_BASE + 0x28u)
 
 #define GPIOA_BASE 0x40020000u
 #define GPIOA_CTL (GPIOA_BASE + 0x00u)
 #define GPIOA_BOP (GPIOA_BASE + 0x18u)
+#define GPIOA_AFSEL0 (GPIOA_BASE + 0x20u)
+#define GPIOA_AFSEL1 (GPIOA_BASE + 0x24u)
 #define GPIOA_BC (GPIOA_BASE + 0x28u)
 
 #define GPIOB_BASE 0x40020400u
@@ -31,10 +35,10 @@
 #define SPI0_DATA (SPI0_BASE + 0x0Cu)
 
 #define PIN_NSS (1u << 4) /* PA4 */
-#define PIN_DC (1u << 5)  /* PA5 */
-#define PIN_BLK (1u << 7) /* PA7 */
-#define PIN_RES (1u << 1) /* PB1 */
+#define PIN_DC (1u << 6)  /* PA6 */
 #define PIN_LED (1u << 0) /* PB0 */
+#define PIN_RES (1u << 1) /* PB1 */
+#define PIN_BLK (1u << 2) /* PB2 */
 
 /* ST7735S commands (matching assets/parts/sitronix/vendor/display_st7735r.h). */
 #define ST7735_RDDID 0x04u
@@ -211,17 +215,28 @@ static void default_handler(void) {
 }
 
 int main(void) {
-  /* Enable GPIOA/GPIOB and SPI0/USART0 clocks in RCU. */
-  mmio_write(RCU_AHB1EN, 0x03u);
-  mmio_write(RCU_APB2EN, 0x00005000u);
+  /* Enable GPIOA/GPIOB (preserving SRAM0..3EN) and USART0 (APB1EN) / SPI0 (APB2EN) clocks. */
+  mmio_write(RCU_AHB1EN, mmio_read(RCU_AHB1EN) | 0x000F0003u);
+  mmio_write(RCU_APB1EN, mmio_read(RCU_APB1EN) | (1u << 18));
+  mmio_write(RCU_APB2EN, mmio_read(RCU_APB2EN) | (1u << 12));
 
+  /* Configure PA4 (NSS) & PA6 (DC) as outputs, PA5 (SCK) & PA7 (MOSI) as AF5, PA9 (USART0_TX) as AF7, preserving SWD. */
+  uint32_t gpioa_af0 = (mmio_read(GPIOA_AFSEL0) & ~((0xFu << 20) | (0xFu << 28))) | (5u << 20) | (5u << 28);
+  mmio_write(GPIOA_AFSEL0, gpioa_af0);
+  uint32_t gpioa_af1 = (mmio_read(GPIOA_AFSEL1) & ~(0xFu << 4)) | (7u << 4);
+  mmio_write(GPIOA_AFSEL1, gpioa_af1);
+  uint32_t gpioa_ctl = (mmio_read(GPIOA_CTL) & ~((3u << 8) | (3u << 10) | (3u << 12) | (3u << 14) | (3u << 18)))
+      | (1u << 8) | (2u << 10) | (1u << 12) | (2u << 14) | (2u << 18);
+  mmio_write(GPIOA_CTL, gpioa_ctl);
+
+  uint32_t gpiob_ctl = (mmio_read(GPIOB_CTL) & ~((3u << 0) | (3u << 2) | (3u << 4)))
+      | (1u << 0) | (1u << 2) | (1u << 4);
+  mmio_write(GPIOB_CTL, gpiob_ctl);
+  mmio_write(GPIOB_BOP, PIN_RES | PIN_BLK);
+  mmio_write(GPIOA_BOP, PIN_NSS);
+
+  mmio_write(USART0_BAUD, 139u); /* 16 MHz / 115200 */
   mmio_write(USART0_CTL0, 0x09u); /* UEN | TEN */
-
-  /* Configure PA4/PA5/PA7 and PB0/PB1 as outputs; deassert RES/NSS, enable BLK. */
-  mmio_write(GPIOA_CTL, (1u << 8) | (1u << 10) | (1u << 14));
-  mmio_write(GPIOB_CTL, (1u << 0) | (1u << 2));
-  mmio_write(GPIOB_BOP, PIN_RES);
-  mmio_write(GPIOA_BOP, PIN_NSS | PIN_BLK);
 
   /* SPI0 master, 8-bit, SWNSSEN=1/SWNSS=1, NSSDRV=0 */
   mmio_write(SPI0_CTL1, 0u);

@@ -1,9 +1,9 @@
-# Pinned reproducible verification environment for frustos:
+# Pinned reproducible verification environment for freertos-rs:
 # Rust stable + embedded targets + Kani + Verus.
 FROM rust:1.86-slim-bookworm
 
 ARG KANI_VERSION=0.61.0
-ARG VERUS_VERSION=0.2026.12.13.c2ee748
+ARG VERUS_VERSION=0.2025.04.12.71e153e
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -14,8 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 RUN rustup target add thumbv7em-none-eabihf riscv32imac-unknown-none-elf \
-    && rustup component add clippy rustfmt \
-    && rustup toolchain install 1.100.1 --profile minimal --no-self-update
+    && rustup component add clippy rustfmt
 
 RUN cargo install --locked kani-verifier --version "${KANI_VERSION}" \
     && cargo kani setup

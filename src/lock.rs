@@ -1,4 +1,4 @@
-//! Critical-section guarded lock with RAII release for `frustos`.
+//! Critical-section guarded lock with RAII release for `freertos-rs`.
 //!
 //! Avoids `static mut` by encapsulating `UnsafeCell<T>` behind an atomic
 //! lock with an RAII `Drop` guard.
@@ -18,6 +18,7 @@ unsafe impl<T: Send> Sync for KernelLock<T> {}
 
 impl<T> KernelLock<T> {
     /// Creates a new unlocked [`KernelLock`].
+    #[must_use]
     pub const fn new(value: T) -> Self {
         Self {
             locked: AtomicBool::new(false),
@@ -78,5 +79,24 @@ impl<T> Drop for KernelLockGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
         crate::port::irq_restore(self.saved_irq);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernel_lock_serializes_and_restores_irq_state() {
+        crate::port::reset_test_port();
+        let lock = KernelLock::new(10u32);
+        {
+            let mut guard = lock.lock();
+            assert_eq!(*guard, 10);
+            *guard = 42;
+            assert!(crate::port::test_port_snapshot().interrupts_masked);
+        }
+        assert!(!crate::port::test_port_snapshot().interrupts_masked);
+        assert_eq!(*lock.lock(), 42);
     }
 }

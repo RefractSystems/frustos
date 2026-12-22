@@ -1,17 +1,15 @@
-//! Pure-Rust `#![no_std]` FreeRTOS task/scheduler and critical-section demo (`T-16672`).
+//! Pure-Rust `#![no_std]` FreeRTOS task/scheduler demo using the safe `sync` veneer.
 
 #![no_std]
 
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_void};
-use core::ptr::null_mut;
+use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use frustos::ffi::{
-    vTaskDelay, vTaskDelayUntil, vTaskDelete, vTaskEnterCritical, vTaskExitCritical, vTaskResume,
-    vTaskStartScheduler, vTaskSuspend, xTaskCreate, xTaskCreateStatic, xTaskGetTickCount,
-};
-use frustos::types::{StackType, StaticTask, TaskHandle, TickType};
+use frustos::ffi::{vTaskEnterCritical, vTaskExitCritical};
+use frustos::sync::{start_scheduler, TaskContext, TaskHandle};
+use frustos::types::{StackType, StaticTask, TickType};
 
 unsafe extern "C" {
     fn board_init();
@@ -26,21 +24,21 @@ fn uart_puts(s: &[u8]) {
 
 const STATIC_TASK_STACK_WORDS: usize = 256;
 
-#[repr(transparent)]
-struct SyncStaticCell<T>(UnsafeCell<T>);
-
-// SAFETY: Mutated only by FreeRTOS task creation before scheduler start.
-unsafe impl<T> Sync for SyncStaticCell<T> {}
-
-static STATIC_STACK: SyncStaticCell<[StackType; STATIC_TASK_STACK_WORDS]> =
-    SyncStaticCell(UnsafeCell::new([0; STATIC_TASK_STACK_WORDS]));
-static STATIC_TCB: SyncStaticCell<StaticTask> =
-    SyncStaticCell(UnsafeCell::new(StaticTask { opaque: [0; 32] }));
-static WORKER_HANDLE_RAW: AtomicU32 = AtomicU32::new(0);
+static mut STATIC_STACK: [StackType; STATIC_TASK_STACK_WORDS] = [0; STATIC_TASK_STACK_WORDS];
+static mut STATIC_TCB: StaticTask = StaticTask::new();
 static CRIT_COUNT: AtomicU32 = AtomicU32::new(0);
 static WORKER_READY: AtomicU32 = AtomicU32::new(0);
 
+struct WorkerSlot(UnsafeCell<MaybeUninit<TaskHandle>>);
+
+// SAFETY: Written once in `main` before `start_scheduler`; read/mutated only by `ctrl_task`.
+unsafe impl Sync for WorkerSlot {}
+
+static WORKER_HANDLE: WorkerSlot = WorkerSlot(UnsafeCell::new(MaybeUninit::uninit()));
+
 extern "C" fn static_task(_arg: *mut c_void) {
+    // SAFETY: Task entry point.
+    let ctx = unsafe { TaskContext::assume() };
     // SAFETY: Critical section balanced before exit.
     unsafe {
         vTaskEnterCritical();
@@ -52,93 +50,86 @@ extern "C" fn static_task(_arg: *mut c_void) {
         uart_puts(b"CRIT_OK\n\0");
     }
     uart_puts(b"STATIC_OK\n\0");
-    // SAFETY: Deleting current task passes null handle.
-    unsafe { vTaskDelete(TaskHandle(null_mut())) };
+    if let Some(cur) = ctx.current() {
+        // SAFETY: Task holds no external resources or mutexes.
+        unsafe { cur.delete_self() };
+    }
+    loop {
+        ctx.delay(100);
+    }
 }
 
 extern "C" fn worker_task(_arg: *mut c_void) {
+    // SAFETY: Task entry point.
+    let ctx = unsafe { TaskContext::assume() };
     WORKER_READY.store(1, Ordering::Release);
-    // SAFETY: Called from a running FreeRTOS task.
-    unsafe { vTaskDelay(1) };
+    ctx.delay(1);
     uart_puts(b"WORKER_RESUMED\n\0");
-    // SAFETY: Called from a running FreeRTOS task with valid TickType pointer.
-    let mut last_wake: TickType = unsafe { xTaskGetTickCount() };
-    // SAFETY: `last_wake` is valid and aligned on the task stack.
-    unsafe { vTaskDelayUntil(&raw mut last_wake, 2) };
+    let mut last_wake: TickType = ctx.tick_count();
+    ctx.delay_until(&mut last_wake, 2);
     uart_puts(b"WORKER_DELAY_UNTIL\n\0");
-    // SAFETY: Called from a running FreeRTOS task.
-    if unsafe { xTaskGetTickCount() } > 0 {
+    if ctx.tick_count() > 0 {
         uart_puts(b"TICK_OK\n\0");
     }
     uart_puts(b"WORKER_DELETE\n\0");
-    // SAFETY: Deleting current task passes null handle.
-    unsafe { vTaskDelete(TaskHandle(null_mut())) };
+    if let Some(cur) = ctx.current() {
+        // SAFETY: Task holds no external resources or mutexes.
+        unsafe { cur.delete_self() };
+    }
+    loop {
+        ctx.delay(100);
+    }
 }
 
 extern "C" fn ctrl_task(_arg: *mut c_void) {
+    // SAFETY: Task entry point.
+    let ctx = unsafe { TaskContext::assume() };
     while WORKER_READY.load(Ordering::Acquire) == 0 {
-        // SAFETY: Called from a running FreeRTOS task.
-        unsafe { vTaskDelay(1) };
+        ctx.delay(1);
     }
-    let worker = TaskHandle(WORKER_HANDLE_RAW.load(Ordering::Acquire) as *mut c_void);
+    // SAFETY: `WORKER_HANDLE` was initialized in `main` and is owned solely by `ctrl_task`.
+    let worker = unsafe { (*WORKER_HANDLE.0.get()).assume_init_mut() };
     uart_puts(b"CTRL_SUSPEND_WORKER\n\0");
-    // SAFETY: `worker` was initialized by `xTaskCreate` before scheduler start.
-    unsafe {
-        vTaskSuspend(worker);
-        vTaskDelay(3);
-    }
+    let _ = worker.suspend(&ctx);
+    ctx.delay(3);
     uart_puts(b"CTRL_RESUME_WORKER\n\0");
-    // SAFETY: `worker` is a valid suspended task handle.
-    unsafe {
-        vTaskResume(worker);
-        vTaskDelay(5);
-    }
+    let _ = worker.resume(&ctx);
+    ctx.delay(5);
     uart_puts(b"TASK_DONE\n\0");
     loop {
-        // SAFETY: Called from a running FreeRTOS task.
-        unsafe { vTaskDelay(100) };
+        ctx.delay(100);
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn main() -> i32 {
+pub extern "C" fn main() -> ! {
     // SAFETY: Hardware init runs once before scheduler startup.
     unsafe {
         board_init();
         board_timer_init();
     }
 
-    let mut worker_handle = TaskHandle(null_mut());
-    // SAFETY: Static buffers, entry points, and task names outlive the scheduler.
-    unsafe {
-        let _ = xTaskCreateStatic(
-            Some(static_task),
-            c"STAT".as_ptr(),
-            STATIC_TASK_STACK_WORDS as u32,
-            null_mut(),
-            3,
-            STATIC_STACK.0.get().cast::<StackType>(),
-            STATIC_TCB.0.get(),
-        );
-        let _ = xTaskCreate(
-            Some(worker_task),
-            c"WORK".as_ptr(),
-            256,
-            null_mut(),
-            2,
-            &raw mut worker_handle,
-        );
-        WORKER_HANDLE_RAW.store(worker_handle.0 as usize as u32, Ordering::Release);
-        let _ = xTaskCreate(
-            Some(ctrl_task),
-            c"CTRL".as_ptr(),
-            256,
-            null_mut(),
-            1,
-            null_mut(),
-        );
-        vTaskStartScheduler();
-    }
+    // SAFETY: Exclusive pre-scheduler initialization context.
+    let ctx = unsafe { TaskContext::assume() };
 
-    0
+    // SAFETY: `STATIC_STACK` and `STATIC_TCB` are `'static mut` and dedicated solely to `STAT`.
+    #[allow(static_mut_refs)]
+    let _ = unsafe {
+        TaskHandle::spawn_static(
+            &ctx,
+            b"STAT",
+            &mut STATIC_STACK,
+            &mut STATIC_TCB,
+            3,
+            static_task,
+        )
+    }
+    .expect("spawn static");
+
+    let worker = TaskHandle::spawn(&ctx, b"WORK", 256, 2, worker_task).expect("spawn worker");
+    // SAFETY: Exclusive pre-scheduler write before `ctrl_task` starts.
+    unsafe { (*WORKER_HANDLE.0.get()).write(worker) };
+
+    let _ = TaskHandle::spawn(&ctx, b"CTRL", 256, 1, ctrl_task).expect("spawn ctrl");
+    start_scheduler(ctx);
 }

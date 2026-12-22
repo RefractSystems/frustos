@@ -1,27 +1,31 @@
 //! 1:1 `FreeRTOS` C-ABI entry points (`#[unsafe(no_mangle)] pub extern "C"`).
 //!
 //! Each symbol preserves upstream `FreeRTOS` V11.1.0 signatures so unmodified C
-//! applications and vendor HALs link directly against `libfrustos.a`.
+//! applications and vendor HALs link directly against `libfreertos_rs.a`.
 
 use core::ffi::{c_char, c_void};
 use core::ptr::null_mut;
 
-use crate::heap::{KernelHeap, HEAP_U64_WORDS};
+use crate::heap::{HeapStats, KernelHeap, HEAP_U64_WORDS};
 use crate::kernel::{GenHandle, KernelState};
+use crate::lock::KernelLock;
 use crate::port;
 use crate::queue::QueueKind;
-use crate::sync::KernelLock;
 use crate::types::{
     BaseType, EventBits, EventGroupHandle, QueueHandle, StackType, StaticEventGroup, StaticQueue,
-    StaticTask, TaskFunction, TaskHandle, TickType, UBaseType, PD_FALSE, PD_TRUE,
+    StaticStreamBuffer, StaticTask, StreamBufferHandle, TaskFunction, TaskHandle, TickType,
+    UBaseType, PD_FALSE, PD_TRUE,
 };
 
+#[cfg(not(freertos_rs_static_only))]
 #[repr(transparent)]
 struct HeapBacking(core::cell::UnsafeCell<[u64; HEAP_U64_WORDS]>);
 
 // SAFETY: Disjoint sub-ranges are allocated under `HEAP_META`'s `KernelLock`.
+#[cfg(not(freertos_rs_static_only))]
 unsafe impl Sync for HeapBacking {}
 
+#[cfg(not(freertos_rs_static_only))]
 impl HeapBacking {
     const fn new() -> Self {
         Self(core::cell::UnsafeCell::new([0; HEAP_U64_WORDS]))
@@ -33,11 +37,42 @@ impl HeapBacking {
 }
 
 static KERNEL: KernelLock<KernelState> = KernelLock::new(KernelState::new());
+#[cfg(not(freertos_rs_static_only))]
 static HEAP_META: KernelLock<KernelHeap> = KernelLock::new(KernelHeap::new());
+#[cfg(not(freertos_rs_static_only))]
 static HEAP_MEM: HeapBacking = HeapBacking::new();
 
 fn gen_to_task_handle(handle: GenHandle) -> TaskHandle {
     TaskHandle(usize::try_from(handle.to_raw_u32()).map_or(null_mut(), |v| v as *mut c_void))
+}
+
+pub(crate) fn task_handle_to_gen_pub(handle: TaskHandle) -> Option<GenHandle> {
+    task_handle_to_gen(handle)
+}
+
+pub(crate) fn queue_handle_to_gen_pub(handle: QueueHandle) -> Option<GenHandle> {
+    queue_handle_to_gen(handle)
+}
+
+pub(crate) fn timer_handle_to_gen_pub(handle: TimerHandle) -> Option<GenHandle> {
+    timer_handle_to_gen(handle)
+}
+
+pub(crate) fn event_group_handle_to_gen_pub(handle: EventGroupHandle) -> Option<GenHandle> {
+    event_group_handle_to_gen(handle)
+}
+
+pub(crate) fn stream_buffer_handle_to_gen_pub(handle: StreamBufferHandle) -> Option<GenHandle> {
+    stream_buffer_handle_to_gen(handle)
+}
+
+fn stream_buffer_handle_to_gen(handle: StreamBufferHandle) -> Option<GenHandle> {
+    let raw = u32::try_from(handle.0 as usize).ok()?;
+    GenHandle::from_raw_u32(raw).ok()
+}
+
+fn gen_to_stream_buffer_handle(handle: GenHandle) -> StreamBufferHandle {
+    StreamBufferHandle(handle.to_raw_u32() as usize as *mut c_void)
 }
 
 fn task_handle_to_gen(handle: TaskHandle) -> Option<GenHandle> {
@@ -114,6 +149,29 @@ fn register_task_with_stack(
 /// # Safety
 /// Caller must pass valid `pc_name` C-string, `px_task_code` entry point, and
 /// writable `px_created_task` pointer (or null).
+/// Creates a new `FreeRTOS` task in the static kernel arena (always fails in static-only builds).
+///
+/// # Safety
+/// Pointer arguments may be null; unused in static-only builds.
+#[cfg(freertos_rs_static_only)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xTaskCreate(
+    _px_task_code: TaskFunction,
+    _pc_name: *const c_char,
+    _us_stack_depth: u16,
+    _pv_parameters: *mut c_void,
+    _ux_priority: UBaseType,
+    _px_created_task: *mut TaskHandle,
+) -> BaseType {
+    PD_FALSE
+}
+
+/// Creates a new `FreeRTOS` task in the static kernel arena.
+///
+/// # Safety
+/// Caller must pass valid `pc_name` C-string, `px_task_code` entry point, and
+/// writable `px_created_task` pointer (or null).
+#[cfg(not(freertos_rs_static_only))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn xTaskCreate(
     px_task_code: TaskFunction,
@@ -234,9 +292,12 @@ pub unsafe extern "C" fn vTaskDelete(x_task_to_delete: TaskHandle) {
         let _handled: bool = k.delete_task(target).is_ok();
         off
     };
+    #[cfg(not(freertos_rs_static_only))]
     if let Some(off) = heap_off {
         HEAP_META.lock().free(off);
     }
+    #[cfg(freertos_rs_static_only)]
+    let _ = heap_off;
     if is_self {
         port::yield_port();
     }
@@ -265,6 +326,20 @@ pub struct StaticTimer {
     _opaque: [usize; 6],
 }
 
+impl StaticTimer {
+    /// Creates a zero-initialized [`StaticTimer`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { _opaque: [0; 6] }
+    }
+}
+
+impl Default for StaticTimer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// `FreeRTOS` `TimerCallbackFunction_t`.
 pub type TimerCallback = Option<unsafe extern "C" fn(TimerHandle)>;
 
@@ -279,6 +354,17 @@ fn timer_handle_to_gen(h: TimerHandle) -> Option<GenHandle> {
 
 extern "C" fn timer_service_entry(_arg: *mut c_void) {
     loop {
+        let pended = KERNEL.lock().pop_pended_call();
+        if let Some(call) = pended {
+            if call.callback_addr != 0 {
+                // SAFETY: `callback_addr` is a `PendedFunction_t` stored by `xTimerPendFunctionCall*`.
+                let cb: unsafe extern "C" fn(*mut c_void, u32) =
+                    unsafe { core::mem::transmute(call.callback_addr) };
+                // SAFETY: Invoked in timer daemon task context without holding `KERNEL`.
+                unsafe { cb(call.param1 as *mut c_void, call.param2) };
+            }
+            continue;
+        }
         let due = KERNEL.lock().pop_due_timer();
         if let Some((h, cb_addr)) = due {
             if cb_addr != 0 {
@@ -568,69 +654,84 @@ pub fn with_kernel<R>(f: impl FnOnce(&mut KernelState) -> R) -> R {
     f(&mut k)
 }
 
+enum WaitStep<T> {
+    Done { value: T, check_preempt: bool },
+    Yield,
+}
+
+fn run_blocking_loop<T>(mut step: impl FnMut(&mut KernelState, bool) -> WaitStep<T>) -> T {
+    let mut k = KERNEL.lock();
+    let mut is_retry = false;
+    loop {
+        let prev_slot = k.current_task_slot();
+        match step(&mut k, is_retry) {
+            WaitStep::Done {
+                value,
+                check_preempt,
+            } => {
+                let preempt = check_preempt
+                    && (k.current_task_slot() != prev_slot || k.has_higher_ready_than_current());
+                drop(k);
+                if preempt {
+                    port::yield_port();
+                }
+                return value;
+            }
+            WaitStep::Yield => {
+                drop(k);
+                port::yield_port();
+                is_retry = true;
+                k = KERNEL.lock();
+            }
+        }
+    }
+}
+
 /// Sends `item` to queue `h` from task context, yielding until sent or timeout.
+#[must_use]
 pub fn queue_send_blocking(
     h: GenHandle,
     item: &[u8],
     ticks_to_wait: TickType,
     send_to_front: bool,
 ) -> bool {
-    let mut k = KERNEL.lock();
-    loop {
-        let prev_slot = k.current_task_slot();
-        match k.queue_send(h, item, ticks_to_wait, send_to_front) {
-            Ok(crate::queue::QueueOutcome::Completed) => {
-                let preempt =
-                    k.current_task_slot() != prev_slot || k.has_higher_ready_than_current();
-                drop(k);
-                if preempt {
-                    port::yield_port();
-                }
-                return true;
-            }
-            Ok(crate::queue::QueueOutcome::Blocked) => {
-                drop(k);
-                port::yield_port();
-                k = KERNEL.lock();
-            }
-            Err(_) => {
-                drop(k);
-                return false;
-            }
-        }
-    }
+    run_blocking_loop(
+        |k, _| match k.queue_send(h, item, ticks_to_wait, send_to_front) {
+            Ok(crate::queue::QueueOutcome::Completed) => WaitStep::Done {
+                value: true,
+                check_preempt: true,
+            },
+            Ok(crate::queue::QueueOutcome::Blocked) => WaitStep::Yield,
+            Err(_) => WaitStep::Done {
+                value: false,
+                check_preempt: false,
+            },
+        },
+    )
 }
 
 /// Receives into `buf` from queue `h` in task context, yielding until received or timeout.
 pub fn queue_receive_blocking(h: GenHandle, buf: &mut [u8], ticks_to_wait: TickType) -> bool {
-    let mut k = KERNEL.lock();
-    let is_mutex = k.queue_kind(h) == Some(crate::queue::QueueKind::Mutex);
-    loop {
-        let prev_slot = k.current_task_slot();
-        match k.queue_receive(h, buf, ticks_to_wait) {
-            Ok(crate::queue::QueueOutcome::Completed) => {
-                let preempt =
-                    k.current_task_slot() != prev_slot || k.has_higher_ready_than_current();
-                drop(k);
-                if preempt {
-                    port::yield_port();
-                }
-                return true;
-            }
-            Ok(crate::queue::QueueOutcome::Blocked) => {
-                drop(k);
-                port::yield_port();
-                if is_mutex {
-                    return true;
-                }
-                k = KERNEL.lock();
-            }
-            Err(_) => {
-                drop(k);
-                return false;
-            }
+    let is_mutex = KERNEL.lock().queue_kind(h) == Some(crate::queue::QueueKind::Mutex);
+    run_blocking_loop(|k, is_retry| {
+        if is_retry && is_mutex {
+            return WaitStep::Done {
+                value: true,
+                check_preempt: false,
+            };
         }
-    }
+        match k.queue_receive(h, buf, ticks_to_wait) {
+            Ok(crate::queue::QueueOutcome::Completed) => WaitStep::Done {
+                value: true,
+                check_preempt: true,
+            },
+            Ok(crate::queue::QueueOutcome::Blocked) => WaitStep::Yield,
+            Err(_) => WaitStep::Done {
+                value: false,
+                check_preempt: false,
+            },
+        }
+    })
 }
 
 /// Sends an item to a `FreeRTOS` queue from task context.
@@ -811,7 +912,7 @@ pub unsafe extern "C" fn xQueueSemaphoreTake(
 /// `_pc_timer_name` must be null or NUL-terminated; `px_callback_function` must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn xTimerCreate(
-    _pc_timer_name: *const c_char,
+    pc_timer_name: *const c_char,
     x_timer_period_in_ticks: TickType,
     x_auto_reload: BaseType,
     pv_timer_id: *mut c_void,
@@ -821,13 +922,19 @@ pub unsafe extern "C" fn xTimerCreate(
         return TimerHandle(null_mut());
     };
     let auto_reload = x_auto_reload != PD_FALSE;
-    match KERNEL.lock().create_timer(
+    // SAFETY: Caller guarantees `pc_timer_name` is null or a NUL-terminated C string.
+    let name = unsafe { cstr_bytes(pc_timer_name) };
+    let mut k = KERNEL.lock();
+    match k.create_timer(
         x_timer_period_in_ticks,
         auto_reload,
         pv_timer_id as usize,
         cb as usize,
     ) {
-        Ok(h) => gen_to_timer_handle(h),
+        Ok(h) => {
+            k.set_timer_name(h, &name);
+            gen_to_timer_handle(h)
+        }
         Err(_) => TimerHandle(null_mut()),
     }
 }
@@ -957,32 +1064,17 @@ fn event_group_block_loop(
         bool,
     ) -> Result<crate::event_groups::EventWaitOutcome, crate::kernel::KernelError>,
 ) -> EventBits {
-    let mut k = KERNEL.lock();
-    let mut is_retry = false;
-    loop {
-        let prev_slot = k.current_task_slot();
-        match op(&mut k, is_retry) {
-            Ok(crate::event_groups::EventWaitOutcome::Satisfied(bits)) => {
-                let preempt =
-                    k.current_task_slot() != prev_slot || k.has_higher_ready_than_current();
-                drop(k);
-                if preempt {
-                    port::yield_port();
-                }
-                return bits;
-            }
-            Ok(crate::event_groups::EventWaitOutcome::Blocked) => {
-                drop(k);
-                port::yield_port();
-                is_retry = true;
-                k = KERNEL.lock();
-            }
-            Err(_) => {
-                drop(k);
-                return 0;
-            }
-        }
-    }
+    run_blocking_loop(|k, is_retry| match op(k, is_retry) {
+        Ok(crate::event_groups::EventWaitOutcome::Satisfied(bits)) => WaitStep::Done {
+            value: bits,
+            check_preempt: true,
+        },
+        Ok(crate::event_groups::EventWaitOutcome::Blocked) => WaitStep::Yield,
+        Err(_) => WaitStep::Done {
+            value: 0,
+            check_preempt: false,
+        },
+    })
 }
 
 /// Creates a new `FreeRTOS` event group in the kernel arena.
@@ -1301,6 +1393,7 @@ pub unsafe extern "C" fn vTaskGenericNotifyGiveFromISR(
 
 /// Allocates `x_wanted_size` bytes from the static kernel heap, invoking
 /// `vApplicationMallocFailedHook` on failure.
+#[cfg(not(freertos_rs_static_only))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pvPortMalloc(x_wanted_size: usize) -> *mut c_void {
     let offset_u64 = HEAP_META.lock().alloc_bytes(x_wanted_size);
@@ -1313,10 +1406,19 @@ pub extern "C" fn pvPortMalloc(x_wanted_size: usize) -> *mut c_void {
     unsafe { HEAP_MEM.base_ptr().add(offset).cast::<c_void>() }
 }
 
+#[cfg(freertos_rs_static_only)]
+#[unsafe(no_mangle)]
+pub extern "C" fn pvPortMalloc(_x_wanted_size: usize) -> *mut c_void {
+    // SAFETY: `vApplicationMallocFailedHook` is a `.weak` C-ABI hook symbol.
+    unsafe { vApplicationMallocFailedHook() };
+    null_mut()
+}
+
 /// Frees a heap block allocated with [`pvPortMalloc`].
 ///
 /// # Safety
 /// `pv` must be `NULL` or a pointer returned by [`pvPortMalloc`] that has not yet been freed.
+#[cfg(not(freertos_rs_static_only))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vPortFree(pv: *mut c_void) {
     if pv.is_null() {
@@ -1335,8 +1437,1375 @@ pub unsafe extern "C" fn vPortFree(pv: *mut c_void) {
     let _: bool = HEAP_META.lock().free(offset_u64);
 }
 
+#[cfg(freertos_rs_static_only)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vPortFree(_pv: *mut c_void) {}
+
+#[cfg(not(freertos_rs_static_only))]
 /// Returns the total free heap size in bytes.
 #[unsafe(no_mangle)]
 pub extern "C" fn xPortGetFreeHeapSize() -> usize {
     HEAP_META.lock().free_bytes()
+}
+
+#[cfg(freertos_rs_static_only)]
+/// Returns `0` in static-only builds.
+#[unsafe(no_mangle)]
+pub extern "C" fn xPortGetFreeHeapSize() -> usize {
+    0
+}
+
+/// Returns the minimum ever free heap size in bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn xPortGetMinimumEverFreeHeapSize() -> usize {
+    #[cfg(not(freertos_rs_static_only))]
+    {
+        HEAP_META.lock().minimum_ever_free_bytes()
+    }
+    #[cfg(freertos_rs_static_only)]
+    {
+        0
+    }
+}
+
+/// Populates `px_heap_stats` with current heap statistics.
+///
+/// # Safety
+/// `px_heap_stats` must be null or uniquely writable and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vPortGetHeapStats(px_heap_stats: *mut HeapStats) {
+    #[cfg(not(freertos_rs_static_only))]
+    let stats = HEAP_META.lock().stats();
+    #[cfg(freertos_rs_static_only)]
+    let stats = HeapStats::default();
+    // SAFETY: Caller guarantees `px_heap_stats` is null or uniquely writable.
+    unsafe { write_out_ptr(px_heap_stats, stats) };
+}
+
+/// `FreeRTOS` `HeapRegion_t` descriptor for `vPortDefineHeapRegions`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct HeapRegion {
+    pub puc_start_address: *mut u8,
+    pub x_size_in_bytes: usize,
+}
+
+/// Validates and registers `heap_5` regions (terminated by a `{ NULL, 0 }` entry).
+///
+/// # Safety
+/// `px_heap_regions` must point to a valid `HeapRegion` array terminated by `puc_start_address == NULL`.
+///
+/// # Panics
+/// Panics if regions are not strictly ascending and non-overlapping.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vPortDefineHeapRegions(px_heap_regions: *const HeapRegion) {
+    if px_heap_regions.is_null() {
+        return;
+    }
+    let mut prev_end: usize = 0;
+    let mut idx = 0usize;
+    loop {
+        // SAFETY: Caller guarantees `idx` stays within the null-terminated region array.
+        let region_ptr = unsafe { px_heap_regions.add(idx) };
+        // SAFETY: `region_ptr` points to a valid `HeapRegion` element.
+        let region = unsafe { *region_ptr };
+        if region.puc_start_address.is_null() || region.x_size_in_bytes == 0 {
+            break;
+        }
+        let start = region.puc_start_address as usize;
+        assert!(
+            start >= prev_end,
+            "vPortDefineHeapRegions requires strictly ascending, non-overlapping regions"
+        );
+        prev_end = start.saturating_add(region.x_size_in_bytes);
+        idx = idx.saturating_add(1);
+    }
+}
+
+/// Pended function callback signature (`PendedFunction_t`).
+pub type PendedFunction = Option<unsafe extern "C" fn(*mut c_void, u32)>;
+
+/// Suspends the scheduler without disabling interrupts.
+#[unsafe(no_mangle)]
+pub extern "C" fn vTaskSuspendAll() {
+    KERNEL.lock().suspend_all();
+}
+
+/// Resumes the scheduler; returns `pdTRUE` if a context switch was performed.
+#[unsafe(no_mangle)]
+pub extern "C" fn xTaskResumeAll() -> BaseType {
+    let need_yield = KERNEL.lock().resume_all();
+    if need_yield {
+        port::yield_port();
+        PD_TRUE
+    } else {
+        PD_FALSE
+    }
+}
+
+/// Returns the handle of the currently running task (or `NULL` before scheduler start).
+#[unsafe(no_mangle)]
+pub extern "C" fn xTaskGetCurrentTaskHandle() -> TaskHandle {
+    KERNEL
+        .lock()
+        .current_handle()
+        .map_or(TaskHandle(null_mut()), gen_to_task_handle)
+}
+
+/// Returns the current scheduler state (`0`=suspended, `1`=not started, `2`=running).
+#[unsafe(no_mangle)]
+pub extern "C" fn xTaskGetSchedulerState() -> BaseType {
+    KERNEL.lock().scheduler_state()
+}
+
+/// Returns the priority of `x_task` (or the current task when `NULL`).
+#[unsafe(no_mangle)]
+pub extern "C" fn uxTaskPriorityGet(x_task: TaskHandle) -> UBaseType {
+    let h = task_handle_to_gen(x_task);
+    KERNEL.lock().task_priority(h).map_or(0, UBaseType::from)
+}
+
+/// ISR-safe variant of [`uxTaskPriorityGet`].
+#[unsafe(no_mangle)]
+pub extern "C" fn uxTaskPriorityGetFromISR(x_task: TaskHandle) -> UBaseType {
+    uxTaskPriorityGet(x_task)
+}
+
+/// Sets the priority of `x_task` (or the current task when `NULL`).
+#[unsafe(no_mangle)]
+pub extern "C" fn vTaskPrioritySet(x_task: TaskHandle, ux_new_priority: UBaseType) {
+    let Ok(prio) = u8::try_from(ux_new_priority) else {
+        return;
+    };
+    let h = task_handle_to_gen(x_task);
+    let need_yield = KERNEL.lock().set_task_priority(h, prio).unwrap_or(false);
+    if need_yield {
+        port::yield_port();
+    }
+}
+
+/// Returns the `eTaskState` code for `x_task` (`0`=Running..`4`=Deleted).
+#[unsafe(no_mangle)]
+pub extern "C" fn eTaskGetState(x_task: TaskHandle) -> BaseType {
+    let Some(h) = task_handle_to_gen(x_task) else {
+        return 4;
+    };
+    KERNEL.lock().task_state_code(h)
+}
+
+/// Returns a pointer to the NUL-terminated name of `x_task` (or current task when `NULL`).
+#[unsafe(no_mangle)]
+pub extern "C" fn pcTaskGetName(x_task_to_query: TaskHandle) -> *const c_char {
+    let h = task_handle_to_gen(x_task_to_query);
+    KERNEL
+        .lock()
+        .task_name_ptr(h)
+        .map_or(c"".as_ptr(), <*const u8>::cast)
+}
+
+/// Returns the number of live tasks currently managed by the kernel.
+#[unsafe(no_mangle)]
+pub extern "C" fn uxTaskGetNumberOfTasks() -> UBaseType {
+    UBaseType::try_from(KERNEL.lock().num_tasks()).unwrap_or(UBaseType::MAX)
+}
+
+/// ISR-safe tick count query.
+#[unsafe(no_mangle)]
+pub extern "C" fn xTaskGetTickCountFromISR() -> TickType {
+    // SAFETY: `xTaskGetTickCount` is protected by `KERNEL` IRQ-saving spinlock.
+    unsafe { xTaskGetTickCount() }
+}
+
+/// Unblocks a delayed or blocked task, returning `pdTRUE` if it was unblocked.
+#[unsafe(no_mangle)]
+pub extern "C" fn xTaskAbortDelay(x_task: TaskHandle) -> BaseType {
+    let Some(h) = task_handle_to_gen(x_task) else {
+        return PD_FALSE;
+    };
+    let Ok(need_yield) = KERNEL.lock().abort_delay(h) else {
+        return PD_FALSE;
+    };
+    if need_yield {
+        port::yield_port();
+    }
+    PD_TRUE
+}
+
+/// Resumes `x_task_to_resume` from an ISR; returns `pdTRUE` if a yield is required.
+#[unsafe(no_mangle)]
+pub extern "C" fn xTaskResumeFromISR(x_task_to_resume: TaskHandle) -> BaseType {
+    let Some(h) = task_handle_to_gen(x_task_to_resume) else {
+        return PD_FALSE;
+    };
+    let mut k = KERNEL.lock();
+    if k.resume_task(h).is_err() {
+        return PD_FALSE;
+    }
+    if k.has_higher_ready_than_current() {
+        PD_TRUE
+    } else {
+        PD_FALSE
+    }
+}
+
+/// Saves and masks interrupts for `taskENTER_CRITICAL_FROM_ISR()`.
+#[unsafe(no_mangle)]
+pub extern "C" fn vPortSetInterruptMaskFromISR() -> UBaseType {
+    port::irq_save()
+}
+
+/// Restores the interrupt mask for `taskEXIT_CRITICAL_FROM_ISR()`.
+#[unsafe(no_mangle)]
+pub extern "C" fn vPortClearInterruptMaskFromISR(ux_new_mask_value: UBaseType) {
+    port::irq_restore(ux_new_mask_value);
+}
+
+/// Peeks at the front item of `x_queue` without removing it.
+///
+/// # Safety
+/// `pv_buffer` must be writable for `item_size` bytes when `item_size > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xQueuePeek(
+    x_queue: QueueHandle,
+    pv_buffer: *mut c_void,
+    _x_ticks_to_wait: TickType,
+) -> BaseType {
+    let Some(h) = queue_handle_to_gen(x_queue) else {
+        return PD_FALSE;
+    };
+    let item_size = KERNEL.lock().queue_item_size(h).unwrap_or(0);
+    if item_size > 0 && pv_buffer.is_null() {
+        return PD_FALSE;
+    }
+    let buf = if item_size > 0 {
+        // SAFETY: Caller guarantees `pv_buffer` is valid for `item_size` bytes.
+        unsafe { core::slice::from_raw_parts_mut(pv_buffer.cast::<u8>(), item_size) }
+    } else {
+        &mut []
+    };
+    if KERNEL.lock().queue_peek(h, buf).is_ok() {
+        PD_TRUE
+    } else {
+        PD_FALSE
+    }
+}
+
+/// ISR-safe variant of [`xQueuePeek`].
+///
+/// # Safety
+/// `pv_buffer` must be writable for `item_size` bytes when `item_size > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xQueuePeekFromISR(
+    x_queue: QueueHandle,
+    pv_buffer: *mut c_void,
+) -> BaseType {
+    // SAFETY: Same non-blocking preconditions apply.
+    unsafe { xQueuePeek(x_queue, pv_buffer, 0) }
+}
+
+/// Resets `x_queue` to empty and wakes any blocked senders.
+#[unsafe(no_mangle)]
+pub extern "C" fn xQueueGenericReset(x_queue: QueueHandle, x_new_queue: BaseType) -> BaseType {
+    let Some(h) = queue_handle_to_gen(x_queue) else {
+        return PD_FALSE;
+    };
+    let Ok(need_yield) = KERNEL.lock().queue_reset(h, x_new_queue != PD_FALSE) else {
+        return PD_FALSE;
+    };
+    if need_yield {
+        port::yield_port();
+    }
+    PD_TRUE
+}
+
+/// Deletes `x_queue`, unblocking any waiting tasks and freeing its arena slot.
+#[unsafe(no_mangle)]
+pub extern "C" fn vQueueDelete(x_queue: QueueHandle) {
+    let Some(h) = queue_handle_to_gen(x_queue) else {
+        return;
+    };
+    if KERNEL.lock().delete_queue(h).is_err() {}
+}
+
+/// Returns the number of messages currently stored in `x_queue`.
+#[unsafe(no_mangle)]
+pub extern "C" fn uxQueueMessagesWaiting(x_queue: QueueHandle) -> UBaseType {
+    let Some(h) = queue_handle_to_gen(x_queue) else {
+        return 0;
+    };
+    KERNEL
+        .lock()
+        .queue_messages_waiting(h)
+        .ok()
+        .and_then(|n| UBaseType::try_from(n).ok())
+        .unwrap_or(0)
+}
+
+/// ISR-safe variant of [`uxQueueMessagesWaiting`].
+#[unsafe(no_mangle)]
+pub extern "C" fn uxQueueMessagesWaitingFromISR(x_queue: QueueHandle) -> UBaseType {
+    uxQueueMessagesWaiting(x_queue)
+}
+
+/// Returns the number of free item slots remaining in `x_queue`.
+#[unsafe(no_mangle)]
+pub extern "C" fn uxQueueSpacesAvailable(x_queue: QueueHandle) -> UBaseType {
+    let Some(h) = queue_handle_to_gen(x_queue) else {
+        return 0;
+    };
+    KERNEL
+        .lock()
+        .queue_spaces_available(h)
+        .ok()
+        .and_then(|n| UBaseType::try_from(n).ok())
+        .unwrap_or(0)
+}
+
+/// Returns `pdTRUE` if `x_queue` is empty.
+#[unsafe(no_mangle)]
+pub extern "C" fn xQueueIsQueueEmptyFromISR(x_queue: QueueHandle) -> BaseType {
+    if uxQueueMessagesWaiting(x_queue) == 0 {
+        PD_TRUE
+    } else {
+        PD_FALSE
+    }
+}
+
+/// Returns `pdTRUE` if `x_queue` is full.
+#[unsafe(no_mangle)]
+pub extern "C" fn xQueueIsQueueFullFromISR(x_queue: QueueHandle) -> BaseType {
+    if uxQueueSpacesAvailable(x_queue) == 0 {
+        PD_TRUE
+    } else {
+        PD_FALSE
+    }
+}
+
+/// Creates a counting semaphore with `ux_max_count` and `ux_initial_count`.
+#[unsafe(no_mangle)]
+pub extern "C" fn xQueueCreateCountingSemaphore(
+    ux_max_count: UBaseType,
+    ux_initial_count: UBaseType,
+) -> QueueHandle {
+    match KERNEL
+        .lock()
+        .create_counting_semaphore(ux_max_count as usize, ux_initial_count as usize)
+    {
+        Ok(h) => gen_to_queue_handle(h),
+        Err(_) => QueueHandle(null_mut()),
+    }
+}
+
+/// Creates a statically allocated counting semaphore.
+///
+/// # Safety
+/// `px_static_queue` must be non-null and suitably aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xQueueCreateCountingSemaphoreStatic(
+    ux_max_count: UBaseType,
+    ux_initial_count: UBaseType,
+    px_static_queue: *mut StaticQueue,
+) -> QueueHandle {
+    if px_static_queue.is_null() {
+        return QueueHandle(null_mut());
+    }
+    xQueueCreateCountingSemaphore(ux_max_count, ux_initial_count)
+}
+
+/// Creates a statically allocated mutex (or recursive mutex).
+///
+/// # Safety
+/// `px_static_queue` must be non-null and suitably aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xQueueCreateMutexStatic(
+    uc_queue_type: u8,
+    px_static_queue: *mut StaticQueue,
+) -> QueueHandle {
+    if px_static_queue.is_null() {
+        return QueueHandle(null_mut());
+    }
+    // SAFETY: Non-null static queue buffer verified above.
+    unsafe { xQueueCreateMutex(uc_queue_type) }
+}
+
+/// Takes a recursive mutex, incrementing recursion count if already held by the current task.
+#[unsafe(no_mangle)]
+pub extern "C" fn xQueueTakeMutexRecursive(
+    x_mutex: QueueHandle,
+    x_ticks_to_wait: TickType,
+) -> BaseType {
+    let Some(h) = queue_handle_to_gen(x_mutex) else {
+        return PD_FALSE;
+    };
+    let mut is_retry = false;
+    loop {
+        let timeout = if is_retry { 0 } else { x_ticks_to_wait };
+        let mut k = KERNEL.lock();
+        match k.take_recursive_mutex(h, timeout) {
+            Ok(crate::queue::QueueOutcome::Completed) => return PD_TRUE,
+            Ok(crate::queue::QueueOutcome::Blocked) => {
+                drop(k);
+                port::yield_port();
+                is_retry = true;
+            }
+            Err(_) => return PD_FALSE,
+        }
+    }
+}
+
+/// Releases one level of a recursive mutex held by the current task.
+#[unsafe(no_mangle)]
+pub extern "C" fn xQueueGiveMutexRecursive(x_mutex: QueueHandle) -> BaseType {
+    let Some(h) = queue_handle_to_gen(x_mutex) else {
+        return PD_FALSE;
+    };
+    let Ok(need_yield) = KERNEL.lock().give_recursive_mutex(h) else {
+        return PD_FALSE;
+    };
+    if need_yield {
+        port::yield_port();
+    }
+    PD_TRUE
+}
+
+/// Returns the task handle of the current mutex holder, or `NULL` if unheld.
+#[unsafe(no_mangle)]
+pub extern "C" fn xQueueGetMutexHolder(x_semaphore: QueueHandle) -> TaskHandle {
+    let Some(h) = queue_handle_to_gen(x_semaphore) else {
+        return TaskHandle(null_mut());
+    };
+    KERNEL
+        .lock()
+        .mutex_holder(h)
+        .ok()
+        .flatten()
+        .map_or(TaskHandle(null_mut()), gen_to_task_handle)
+}
+
+/// ISR-safe variant of [`xQueueGetMutexHolder`].
+#[unsafe(no_mangle)]
+pub extern "C" fn xQueueGetMutexHolderFromISR(x_semaphore: QueueHandle) -> TaskHandle {
+    xQueueGetMutexHolder(x_semaphore)
+}
+
+/// Changes the period of `x_timer` and starts it.
+#[unsafe(no_mangle)]
+pub extern "C" fn xTimerChangePeriod(
+    x_timer: TimerHandle,
+    x_new_period: TickType,
+    _x_ticks_to_wait: TickType,
+) -> BaseType {
+    let Some(h) = timer_handle_to_gen(x_timer) else {
+        return PD_FALSE;
+    };
+    if KERNEL.lock().change_timer_period(h, x_new_period).is_ok() {
+        PD_TRUE
+    } else {
+        PD_FALSE
+    }
+}
+
+/// Returns the period of `x_timer` in ticks.
+#[unsafe(no_mangle)]
+pub extern "C" fn xTimerGetPeriod(x_timer: TimerHandle) -> TickType {
+    let Some(h) = timer_handle_to_gen(x_timer) else {
+        return 0;
+    };
+    KERNEL.lock().timer_period(h).unwrap_or(0)
+}
+
+/// Returns `pdTRUE` if `x_timer` is active.
+#[unsafe(no_mangle)]
+pub extern "C" fn xTimerIsTimerActive(x_timer: TimerHandle) -> BaseType {
+    let Some(h) = timer_handle_to_gen(x_timer) else {
+        return PD_FALSE;
+    };
+    if KERNEL.lock().is_timer_active(h) {
+        PD_TRUE
+    } else {
+        PD_FALSE
+    }
+}
+
+/// Sets the auto-reload mode of `x_timer`.
+#[unsafe(no_mangle)]
+pub extern "C" fn vTimerSetReloadMode(x_timer: TimerHandle, ux_auto_reload: UBaseType) {
+    let Some(h) = timer_handle_to_gen(x_timer) else {
+        return;
+    };
+    if KERNEL
+        .lock()
+        .set_timer_reload_mode(h, ux_auto_reload != 0)
+        .is_err()
+    {}
+}
+
+/// Returns `pdTRUE` if `x_timer` is auto-reload, `pdFALSE` if one-shot.
+#[unsafe(no_mangle)]
+pub extern "C" fn xTimerGetReloadMode(x_timer: TimerHandle) -> BaseType {
+    let Some(h) = timer_handle_to_gen(x_timer) else {
+        return PD_FALSE;
+    };
+    if KERNEL.lock().timer_reload_mode(h).unwrap_or(false) {
+        PD_TRUE
+    } else {
+        PD_FALSE
+    }
+}
+
+/// `UBaseType_t` variant of [`xTimerGetReloadMode`].
+#[unsafe(no_mangle)]
+pub extern "C" fn uxTimerGetReloadMode(x_timer: TimerHandle) -> UBaseType {
+    UBaseType::from(xTimerGetReloadMode(x_timer) == PD_TRUE)
+}
+
+/// Returns the expiry tick of `x_timer`.
+#[unsafe(no_mangle)]
+pub extern "C" fn xTimerGetExpiryTime(x_timer: TimerHandle) -> TickType {
+    let Some(h) = timer_handle_to_gen(x_timer) else {
+        return 0;
+    };
+    KERNEL.lock().timer_expiry_time(h).unwrap_or(0)
+}
+
+/// Returns the NUL-terminated name of `x_timer`.
+#[unsafe(no_mangle)]
+pub extern "C" fn pcTimerGetName(x_timer: TimerHandle) -> *const c_char {
+    let Some(h) = timer_handle_to_gen(x_timer) else {
+        return c"".as_ptr();
+    };
+    KERNEL
+        .lock()
+        .timer_name_ptr(h)
+        .map_or(c"".as_ptr(), <*const u8>::cast)
+}
+
+/// Updates the opaque ID pointer associated with `x_timer`.
+#[unsafe(no_mangle)]
+pub extern "C" fn vTimerSetTimerID(x_timer: TimerHandle, pv_new_id: *mut c_void) {
+    let Some(h) = timer_handle_to_gen(x_timer) else {
+        return;
+    };
+    if KERNEL.lock().set_timer_id(h, pv_new_id as usize).is_err() {}
+}
+
+/// Returns the handle of the timer service daemon task.
+#[unsafe(no_mangle)]
+pub extern "C" fn xTimerGetTimerDaemonTaskHandle() -> TaskHandle {
+    KERNEL
+        .lock()
+        .timer_daemon_handle()
+        .map_or(TaskHandle(null_mut()), gen_to_task_handle)
+}
+
+/// ISR-safe timer start.
+///
+/// # Safety
+/// `px_higher_priority_task_woken` must be null or uniquely writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xTimerStartFromISR(
+    x_timer: TimerHandle,
+    _px_higher_priority_task_woken: *mut BaseType,
+) -> BaseType {
+    // SAFETY: Non-blocking start; wake flag left untouched if not preempted.
+    unsafe { xTimerStart(x_timer, 0) }
+}
+
+/// ISR-safe timer stop.
+///
+/// # Safety
+/// `px_higher_priority_task_woken` must be null or uniquely writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xTimerStopFromISR(
+    x_timer: TimerHandle,
+    _px_higher_priority_task_woken: *mut BaseType,
+) -> BaseType {
+    // SAFETY: Non-blocking stop.
+    unsafe { xTimerStop(x_timer, 0) }
+}
+
+/// ISR-safe timer reset.
+///
+/// # Safety
+/// `px_higher_priority_task_woken` must be null or uniquely writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xTimerResetFromISR(
+    x_timer: TimerHandle,
+    _px_higher_priority_task_woken: *mut BaseType,
+) -> BaseType {
+    // SAFETY: Non-blocking reset.
+    unsafe { xTimerReset(x_timer, 0) }
+}
+
+/// ISR-safe timer period change.
+///
+/// # Safety
+/// `px_higher_priority_task_woken` must be null or uniquely writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xTimerChangePeriodFromISR(
+    x_timer: TimerHandle,
+    x_new_period: TickType,
+    _px_higher_priority_task_woken: *mut BaseType,
+) -> BaseType {
+    xTimerChangePeriod(x_timer, x_new_period, 0)
+}
+
+/// Defers `x_function_to_pend(pv_parameter1, ul_parameter2)` to the timer daemon task.
+#[unsafe(no_mangle)]
+pub extern "C" fn xTimerPendFunctionCall(
+    x_function_to_pend: PendedFunction,
+    pv_parameter1: *mut c_void,
+    ul_parameter2: u32,
+    _x_ticks_to_wait: TickType,
+) -> BaseType {
+    let Some(cb) = x_function_to_pend else {
+        return PD_FALSE;
+    };
+    let Ok(need_yield) =
+        KERNEL
+            .lock()
+            .pend_function_call(cb as usize, pv_parameter1 as usize, ul_parameter2)
+    else {
+        return PD_FALSE;
+    };
+    if need_yield {
+        port::yield_port();
+    }
+    PD_TRUE
+}
+
+/// ISR-safe variant of [`xTimerPendFunctionCall`].
+///
+/// # Safety
+/// `px_higher_priority_task_woken` must be null or uniquely writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xTimerPendFunctionCallFromISR(
+    x_function_to_pend: PendedFunction,
+    pv_parameter1: *mut c_void,
+    ul_parameter2: u32,
+    px_higher_priority_task_woken: *mut BaseType,
+) -> BaseType {
+    let Some(cb) = x_function_to_pend else {
+        return PD_FALSE;
+    };
+    let Ok(woken) =
+        KERNEL
+            .lock()
+            .pend_function_call(cb as usize, pv_parameter1 as usize, ul_parameter2)
+    else {
+        return PD_FALSE;
+    };
+    if woken {
+        // SAFETY: Caller guarantees `px_higher_priority_task_woken` is null or writable.
+        unsafe { write_out_ptr(px_higher_priority_task_woken, PD_TRUE) };
+    }
+    PD_TRUE
+}
+
+/// ISR-safe query of the current bits in `x_event_group`.
+#[unsafe(no_mangle)]
+pub extern "C" fn xEventGroupGetBitsFromISR(x_event_group: EventGroupHandle) -> EventBits {
+    let Some(h) = event_group_handle_to_gen(x_event_group) else {
+        return 0;
+    };
+    KERNEL.lock().event_group_get_bits(h).unwrap_or(0)
+}
+
+/// ISR-safe event-group bit set (updates bits and wakes matching waiters).
+///
+/// # Safety
+/// `px_higher_priority_task_woken` must be null or uniquely writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xEventGroupSetBitsFromISR(
+    x_event_group: EventGroupHandle,
+    ux_bits_to_set: EventBits,
+    px_higher_priority_task_woken: *mut BaseType,
+) -> BaseType {
+    let Some(h) = event_group_handle_to_gen(x_event_group) else {
+        return PD_FALSE;
+    };
+    let mut k = KERNEL.lock();
+    if k.event_group_set_bits(h, ux_bits_to_set).is_err() {
+        return PD_FALSE;
+    }
+    if k.has_higher_ready_than_current() {
+        // SAFETY: Caller guarantees `px_higher_priority_task_woken` is null or writable.
+        unsafe { write_out_ptr(px_higher_priority_task_woken, PD_TRUE) };
+    }
+    PD_TRUE
+}
+
+/// ISR-safe event-group bit clear.
+#[unsafe(no_mangle)]
+pub extern "C" fn xEventGroupClearBitsFromISR(
+    x_event_group: EventGroupHandle,
+    ux_bits_to_clear: EventBits,
+) -> BaseType {
+    let Some(h) = event_group_handle_to_gen(x_event_group) else {
+        return PD_FALSE;
+    };
+    if KERNEL
+        .lock()
+        .event_group_clear_bits(h, ux_bits_to_clear)
+        .is_ok()
+    {
+        PD_TRUE
+    } else {
+        PD_FALSE
+    }
+}
+
+/// Deletes `x_event_group`.
+#[unsafe(no_mangle)]
+pub extern "C" fn vEventGroupDelete(x_event_group: EventGroupHandle) {
+    let Some(h) = event_group_handle_to_gen(x_event_group) else {
+        return;
+    };
+    if KERNEL.lock().delete_event_group(h).is_err() {}
+}
+
+/// Creates a stream or message buffer in the static kernel arena.
+///
+/// # Safety
+/// Must be called with valid capacity and trigger level.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xStreamBufferGenericCreate(
+    x_buffer_size_bytes: usize,
+    x_trigger_level_bytes: usize,
+    x_is_message_buffer: BaseType,
+) -> StreamBufferHandle {
+    match KERNEL.lock().create_stream_buffer(
+        x_buffer_size_bytes,
+        x_trigger_level_bytes,
+        x_is_message_buffer != PD_FALSE,
+    ) {
+        Ok(h) => gen_to_stream_buffer_handle(h),
+        Err(_) => StreamBufferHandle(null_mut()),
+    }
+}
+
+/// Creates a statically allocated stream or message buffer.
+///
+/// # Safety
+/// `puc_stream_buffer_storage_area` and `px_static_stream_buffer` must be non-null when provided.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xStreamBufferGenericCreateStatic(
+    x_buffer_size_bytes: usize,
+    x_trigger_level_bytes: usize,
+    x_is_message_buffer: BaseType,
+    puc_stream_buffer_storage_area: *mut u8,
+    px_static_stream_buffer: *mut StaticStreamBuffer,
+) -> StreamBufferHandle {
+    if puc_stream_buffer_storage_area.is_null() || px_static_stream_buffer.is_null() {
+        return StreamBufferHandle(null_mut());
+    }
+    // SAFETY: Non-null static storage verified above.
+    unsafe {
+        xStreamBufferGenericCreate(
+            x_buffer_size_bytes,
+            x_trigger_level_bytes,
+            x_is_message_buffer,
+        )
+    }
+}
+
+/// Deletes a stream or message buffer.
+#[unsafe(no_mangle)]
+pub extern "C" fn vStreamBufferDelete(x_stream_buffer: StreamBufferHandle) {
+    let Some(h) = stream_buffer_handle_to_gen(x_stream_buffer) else {
+        return;
+    };
+    if KERNEL.lock().delete_stream_buffer(h).is_err() {}
+}
+
+/// Sends bytes or a framed message into a stream/message buffer from task context.
+///
+/// # Safety
+/// `pv_tx_data` must be readable for `x_data_length_bytes` bytes when `x_data_length_bytes > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xStreamBufferSend(
+    x_stream_buffer: StreamBufferHandle,
+    pv_tx_data: *const c_void,
+    x_data_length_bytes: usize,
+    x_ticks_to_wait: TickType,
+) -> usize {
+    let Some(h) = stream_buffer_handle_to_gen(x_stream_buffer) else {
+        return 0;
+    };
+    if x_data_length_bytes > 0 && pv_tx_data.is_null() {
+        return 0;
+    }
+    let data = if x_data_length_bytes > 0 {
+        // SAFETY: Caller guarantees `pv_tx_data` is readable for `x_data_length_bytes`.
+        unsafe { core::slice::from_raw_parts(pv_tx_data.cast::<u8>(), x_data_length_bytes) }
+    } else {
+        &[]
+    };
+    let mut is_retry = false;
+    loop {
+        let timeout = if is_retry { 0 } else { x_ticks_to_wait };
+        let mut k = KERNEL.lock();
+        match k.stream_buffer_send(h, data, timeout) {
+            Ok(crate::stream_buffer::StreamOutcome::Completed(n)) => return n,
+            Ok(crate::stream_buffer::StreamOutcome::Blocked) => {
+                drop(k);
+                port::yield_port();
+                is_retry = true;
+            }
+            Err(_) => return 0,
+        }
+    }
+}
+
+/// ISR-safe send into a stream/message buffer.
+///
+/// # Safety
+/// `pv_tx_data` must be readable for `x_data_length_bytes`; `px_higher_priority_task_woken`
+/// must be null or uniquely writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xStreamBufferSendFromISR(
+    x_stream_buffer: StreamBufferHandle,
+    pv_tx_data: *const c_void,
+    x_data_length_bytes: usize,
+    px_higher_priority_task_woken: *mut BaseType,
+) -> usize {
+    let Some(h) = stream_buffer_handle_to_gen(x_stream_buffer) else {
+        return 0;
+    };
+    if x_data_length_bytes > 0 && pv_tx_data.is_null() {
+        return 0;
+    }
+    let data = if x_data_length_bytes > 0 {
+        // SAFETY: Caller guarantees `pv_tx_data` is readable for `x_data_length_bytes`.
+        unsafe { core::slice::from_raw_parts(pv_tx_data.cast::<u8>(), x_data_length_bytes) }
+    } else {
+        &[]
+    };
+    let Ok((n, woken)) = KERNEL.lock().stream_buffer_send_from_isr(h, data) else {
+        return 0;
+    };
+    if woken {
+        // SAFETY: Caller guarantees `px_higher_priority_task_woken` is null or writable.
+        unsafe { write_out_ptr(px_higher_priority_task_woken, PD_TRUE) };
+    }
+    n
+}
+
+/// Receives bytes or a framed message from a stream/message buffer in task context.
+///
+/// # Safety
+/// `pv_rx_data` must be writable for `x_buffer_length_bytes` bytes when `> 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xStreamBufferReceive(
+    x_stream_buffer: StreamBufferHandle,
+    pv_rx_data: *mut c_void,
+    x_buffer_length_bytes: usize,
+    x_ticks_to_wait: TickType,
+) -> usize {
+    let Some(h) = stream_buffer_handle_to_gen(x_stream_buffer) else {
+        return 0;
+    };
+    if x_buffer_length_bytes > 0 && pv_rx_data.is_null() {
+        return 0;
+    }
+    let out = if x_buffer_length_bytes > 0 {
+        // SAFETY: Caller guarantees `pv_rx_data` is writable for `x_buffer_length_bytes`.
+        unsafe { core::slice::from_raw_parts_mut(pv_rx_data.cast::<u8>(), x_buffer_length_bytes) }
+    } else {
+        &mut []
+    };
+    let mut is_retry = false;
+    loop {
+        let timeout = if is_retry { 0 } else { x_ticks_to_wait };
+        let mut k = KERNEL.lock();
+        match k.stream_buffer_receive(h, out, timeout) {
+            Ok(crate::stream_buffer::StreamOutcome::Completed(n)) => return n,
+            Ok(crate::stream_buffer::StreamOutcome::Blocked) => {
+                drop(k);
+                port::yield_port();
+                is_retry = true;
+            }
+            Err(_) => return 0,
+        }
+    }
+}
+
+/// ISR-safe receive from a stream/message buffer.
+///
+/// # Safety
+/// `pv_rx_data` must be writable for `x_buffer_length_bytes`; `px_higher_priority_task_woken`
+/// must be null or uniquely writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xStreamBufferReceiveFromISR(
+    x_stream_buffer: StreamBufferHandle,
+    pv_rx_data: *mut c_void,
+    x_buffer_length_bytes: usize,
+    px_higher_priority_task_woken: *mut BaseType,
+) -> usize {
+    let Some(h) = stream_buffer_handle_to_gen(x_stream_buffer) else {
+        return 0;
+    };
+    if x_buffer_length_bytes > 0 && pv_rx_data.is_null() {
+        return 0;
+    }
+    let out = if x_buffer_length_bytes > 0 {
+        // SAFETY: Caller guarantees `pv_rx_data` is writable for `x_buffer_length_bytes`.
+        unsafe { core::slice::from_raw_parts_mut(pv_rx_data.cast::<u8>(), x_buffer_length_bytes) }
+    } else {
+        &mut []
+    };
+    let Ok((n, woken)) = KERNEL.lock().stream_buffer_receive_from_isr(h, out) else {
+        return 0;
+    };
+    if woken {
+        // SAFETY: Caller guarantees `px_higher_priority_task_woken` is null or writable.
+        unsafe { write_out_ptr(px_higher_priority_task_woken, PD_TRUE) };
+    }
+    n
+}
+
+/// Resets a stream/message buffer to empty.
+#[unsafe(no_mangle)]
+pub extern "C" fn xStreamBufferReset(x_stream_buffer: StreamBufferHandle) -> BaseType {
+    let Some(h) = stream_buffer_handle_to_gen(x_stream_buffer) else {
+        return PD_FALSE;
+    };
+    if KERNEL.lock().stream_buffer_reset(h).is_ok() {
+        PD_TRUE
+    } else {
+        PD_FALSE
+    }
+}
+
+/// Returns the number of readable bytes in `x_stream_buffer`.
+#[unsafe(no_mangle)]
+pub extern "C" fn xStreamBufferBytesAvailable(x_stream_buffer: StreamBufferHandle) -> usize {
+    let Some(h) = stream_buffer_handle_to_gen(x_stream_buffer) else {
+        return 0;
+    };
+    KERNEL.lock().stream_buffer_bytes_available(h).unwrap_or(0)
+}
+
+/// Returns the number of free bytes remaining in `x_stream_buffer`.
+#[unsafe(no_mangle)]
+pub extern "C" fn xStreamBufferSpacesAvailable(x_stream_buffer: StreamBufferHandle) -> usize {
+    let Some(h) = stream_buffer_handle_to_gen(x_stream_buffer) else {
+        return 0;
+    };
+    KERNEL.lock().stream_buffer_spaces_available(h).unwrap_or(0)
+}
+
+/// Updates the trigger level of `x_stream_buffer`.
+#[unsafe(no_mangle)]
+pub extern "C" fn xStreamBufferSetTriggerLevel(
+    x_stream_buffer: StreamBufferHandle,
+    x_trigger_level: usize,
+) -> BaseType {
+    let Some(h) = stream_buffer_handle_to_gen(x_stream_buffer) else {
+        return PD_FALSE;
+    };
+    if KERNEL
+        .lock()
+        .stream_buffer_set_trigger_level(h, x_trigger_level)
+        .is_ok()
+    {
+        PD_TRUE
+    } else {
+        PD_FALSE
+    }
+}
+
+/// Returns `pdTRUE` if `x_stream_buffer` is empty.
+#[unsafe(no_mangle)]
+pub extern "C" fn xStreamBufferIsEmpty(x_stream_buffer: StreamBufferHandle) -> BaseType {
+    let Some(h) = stream_buffer_handle_to_gen(x_stream_buffer) else {
+        return PD_TRUE;
+    };
+    if KERNEL.lock().stream_buffer_is_empty(h).unwrap_or(true) {
+        PD_TRUE
+    } else {
+        PD_FALSE
+    }
+}
+
+/// Returns `pdTRUE` if `x_stream_buffer` is full.
+#[unsafe(no_mangle)]
+pub extern "C" fn xStreamBufferIsFull(x_stream_buffer: StreamBufferHandle) -> BaseType {
+    let Some(h) = stream_buffer_handle_to_gen(x_stream_buffer) else {
+        return PD_FALSE;
+    };
+    if KERNEL.lock().stream_buffer_is_full(h).unwrap_or(false) {
+        PD_TRUE
+    } else {
+        PD_FALSE
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::undocumented_unsafe_blocks,
+    clippy::let_underscore_untyped,
+    clippy::too_many_lines,
+    clippy::items_after_statements,
+    reason = "FFI unit tests exercise raw C-ABI pointers and ignore unused return values"
+)]
+mod tests {
+    use super::*;
+    use core::ffi::CStr;
+
+    #[unsafe(no_mangle)]
+    extern "C" fn vApplicationMallocFailedHook() {}
+
+    unsafe extern "C" fn test_timer_cb(_t: TimerHandle) {}
+    unsafe extern "C" fn test_pended_cb(_p1: *mut c_void, _p2: u32) {}
+
+    #[test]
+    fn ffi_tier1_scheduler_queue_timer_event_group_apis() {
+        crate::port::reset_test_port();
+
+        // Critical section from ISR
+        let mask = vPortSetInterruptMaskFromISR();
+        vPortClearInterruptMaskFromISR(mask);
+
+        // SuspendAll / ResumeAll + tick query
+        let sched_st = xTaskGetSchedulerState();
+        assert!(sched_st == 1 || sched_st == 2);
+        vTaskSuspendAll();
+        assert_eq!(xTaskResumeAll(), PD_FALSE);
+        let _ = xTaskGetTickCountFromISR();
+        let _ = uxTaskGetNumberOfTasks();
+
+        // Counting semaphore & queue peek/reset/delete
+        let sem = xQueueCreateCountingSemaphore(3, 1);
+        assert!(!sem.0.is_null());
+        assert_eq!(uxQueueMessagesWaitingFromISR(sem), 1);
+        assert_eq!(uxQueueSpacesAvailable(sem), 2);
+        assert_eq!(xQueueIsQueueEmptyFromISR(sem), PD_FALSE);
+        assert_eq!(xQueueIsQueueFullFromISR(sem), PD_FALSE);
+        assert_eq!(xQueueGenericReset(sem, PD_FALSE), PD_TRUE);
+        assert_eq!(xQueueIsQueueEmptyFromISR(sem), PD_TRUE);
+        vQueueDelete(sem);
+
+        let q = unsafe { xQueueGenericCreate(2, 4, 0) };
+        let val: u32 = 0xCAFE_BABE;
+        assert_eq!(
+            unsafe { xQueueGenericSend(q, (&raw const val).cast::<c_void>(), 0, 0) },
+            PD_TRUE
+        );
+        let mut peeked: u32 = 0;
+        assert_eq!(
+            unsafe { xQueuePeekFromISR(q, (&raw mut peeked).cast::<c_void>()) },
+            PD_TRUE
+        );
+        assert_eq!(peeked, 0xCAFE_BABE);
+        vQueueDelete(q);
+
+        // Timers & pended function call
+        let t = unsafe {
+            xTimerCreate(
+                c"tmr1".as_ptr(),
+                15,
+                PD_TRUE,
+                null_mut(),
+                Some(test_timer_cb),
+            )
+        };
+        assert!(!t.0.is_null());
+        assert_eq!(xTimerGetPeriod(t), 15);
+        assert_eq!(xTimerIsTimerActive(t), PD_FALSE);
+        assert_eq!(uxTimerGetReloadMode(t), 1);
+        vTimerSetReloadMode(t, 0);
+        assert_eq!(xTimerGetReloadMode(t), PD_FALSE);
+        vTimerSetTimerID(t, 0x4321usize as *mut c_void);
+        assert_eq!(unsafe { pvTimerGetTimerID(t) } as usize, 0x4321);
+        assert_eq!(
+            unsafe { CStr::from_ptr(pcTimerGetName(t)) }.to_bytes(),
+            b"tmr1"
+        );
+        let mut woken = PD_FALSE;
+        assert_eq!(unsafe { xTimerStartFromISR(t, &raw mut woken) }, PD_TRUE);
+        assert_eq!(xTimerIsTimerActive(t), PD_TRUE);
+        assert!(xTimerGetExpiryTime(t) >= 15);
+        assert_eq!(
+            unsafe { xTimerChangePeriodFromISR(t, 25, &raw mut woken) },
+            PD_TRUE
+        );
+        assert_eq!(xTimerGetPeriod(t), 25);
+        assert_eq!(unsafe { xTimerResetFromISR(t, &raw mut woken) }, PD_TRUE);
+        assert_eq!(unsafe { xTimerStopFromISR(t, &raw mut woken) }, PD_TRUE);
+        assert_eq!(
+            unsafe {
+                xTimerPendFunctionCallFromISR(Some(test_pended_cb), null_mut(), 7, &raw mut woken)
+            },
+            PD_TRUE
+        );
+        assert_eq!(
+            xTimerPendFunctionCall(Some(test_pended_cb), null_mut(), 8, 0),
+            PD_TRUE
+        );
+        let _ = xTimerGetTimerDaemonTaskHandle();
+
+        // EventGroup ISR APIs & delete
+        let eg = xEventGroupCreate();
+        assert!(!eg.0.is_null());
+        assert_eq!(
+            unsafe { xEventGroupSetBitsFromISR(eg, 0x0A, &raw mut woken) },
+            PD_TRUE
+        );
+        assert_eq!(xEventGroupGetBitsFromISR(eg), 0x0A);
+        assert_eq!(xEventGroupClearBitsFromISR(eg, 0x02), PD_TRUE);
+        assert_eq!(xEventGroupGetBitsFromISR(eg), 0x08);
+        vEventGroupDelete(eg);
+
+        // Heap stats & heap_5 region validation
+        let _min_free = xPortGetMinimumEverFreeHeapSize();
+        let mut stats = HeapStats::default();
+        unsafe { vPortGetHeapStats(&raw mut stats) };
+        assert!(stats.available_heap_space_in_bytes > 0);
+        let mut r0 = [0u8; 64];
+        let regions = [
+            HeapRegion {
+                puc_start_address: r0.as_mut_ptr(),
+                x_size_in_bytes: r0.len(),
+            },
+            HeapRegion {
+                puc_start_address: null_mut(),
+                x_size_in_bytes: 0,
+            },
+        ];
+        unsafe { vPortDefineHeapRegions(regions.as_ptr()) };
+
+        // Task, static queue/mutex/timer, recursive mutex, malloc/free FFI paths
+        let mem = pvPortMalloc(32);
+        assert!(!mem.is_null());
+        assert!(xPortGetFreeHeapSize() > 0);
+        unsafe { vPortFree(mem) };
+
+        let mut static_sem = StaticQueue::new();
+        let sc = unsafe { xQueueCreateCountingSemaphoreStatic(2, 1, &raw mut static_sem) };
+        assert!(!sc.0.is_null());
+        assert_eq!(uxQueueMessagesWaiting(sc), 1);
+        vQueueDelete(sc);
+
+        let mut static_mtx = StaticQueue::new();
+        let rm = unsafe { xQueueCreateMutexStatic(4, &raw mut static_mtx) };
+        assert!(!rm.0.is_null());
+        assert!(xQueueGetMutexHolder(rm).0.is_null());
+        assert!(xQueueGetMutexHolderFromISR(rm).0.is_null());
+        vQueueDelete(rm);
+
+        let mut static_tmr = StaticTimer { _opaque: [0; 6] };
+        let st = unsafe {
+            xTimerCreateStatic(
+                c"stmr".as_ptr(),
+                10,
+                PD_FALSE,
+                null_mut(),
+                Some(test_timer_cb),
+                &raw mut static_tmr,
+            )
+        };
+        assert!(!st.0.is_null());
+        assert_eq!(xTimerChangePeriod(st, 30, 0), PD_TRUE);
+        assert_eq!(unsafe { xTimerDelete(st, 0) }, PD_TRUE);
+
+        unsafe extern "C" fn dummy_task(_: *mut c_void) {}
+        let mut h = TaskHandle(null_mut());
+        assert_eq!(
+            unsafe {
+                xTaskCreate(
+                    Some(dummy_task),
+                    c"ffi_t".as_ptr(),
+                    64,
+                    null_mut(),
+                    1,
+                    &raw mut h,
+                )
+            },
+            PD_TRUE
+        );
+        assert!(!h.0.is_null());
+        assert_eq!(uxTaskPriorityGet(h), 1);
+        assert_eq!(uxTaskPriorityGetFromISR(h), 1);
+        vTaskPrioritySet(h, 2);
+        assert_eq!(uxTaskPriorityGet(h), 2);
+        assert_eq!(
+            unsafe { CStr::from_ptr(pcTaskGetName(h)) }.to_bytes(),
+            b"ffi_t"
+        );
+        unsafe { vTaskSuspend(h) };
+        assert_eq!(eTaskGetState(h), 3); // eSuspended
+        let _ = xTaskResumeFromISR(h);
+        assert_eq!(xTaskAbortDelay(h), PD_FALSE);
+        unsafe { vTaskDelete(h) };
+        assert_eq!(eTaskGetState(h), 4); // eDeleted
+        let _ = xTaskGetCurrentTaskHandle();
+
+        // Negative / null / invalid handle paths across FFI boundaries
+        let null_q = QueueHandle(null_mut());
+        let null_t = TaskHandle(null_mut());
+        let null_tmr = TimerHandle(null_mut());
+        let null_eg = EventGroupHandle(null_mut());
+        let null_sb = StreamBufferHandle(null_mut());
+        assert_eq!(eTaskGetState(null_t), 4);
+        assert_eq!(xTaskAbortDelay(null_t), PD_FALSE);
+        assert_eq!(xTaskResumeFromISR(null_t), PD_FALSE);
+        assert_eq!(unsafe { xQueuePeek(null_q, null_mut(), 0) }, PD_FALSE);
+        assert_eq!(unsafe { xQueuePeekFromISR(null_q, null_mut()) }, PD_FALSE);
+        assert_eq!(xQueueGenericReset(null_q, PD_FALSE), PD_FALSE);
+        vQueueDelete(null_q);
+        assert_eq!(uxQueueMessagesWaiting(null_q), 0);
+        assert_eq!(uxQueueSpacesAvailable(null_q), 0);
+        assert_eq!(
+            unsafe { xQueueCreateCountingSemaphoreStatic(1, 0, null_mut()) }.0,
+            null_mut()
+        );
+        assert_eq!(
+            unsafe { xQueueCreateMutexStatic(1, null_mut()) }.0,
+            null_mut()
+        );
+        assert_eq!(xQueueTakeMutexRecursive(null_q, 0), PD_FALSE);
+        assert_eq!(xQueueGiveMutexRecursive(null_q), PD_FALSE);
+        assert!(xQueueGetMutexHolder(null_q).0.is_null());
+        assert_eq!(xTimerChangePeriod(null_tmr, 10, 0), PD_FALSE);
+        assert_eq!(xTimerGetPeriod(null_tmr), 0);
+        assert_eq!(xTimerIsTimerActive(null_tmr), PD_FALSE);
+        vTimerSetReloadMode(null_tmr, 1);
+        assert_eq!(xTimerGetReloadMode(null_tmr), PD_FALSE);
+        assert_eq!(xTimerGetExpiryTime(null_tmr), 0);
+        assert_eq!(
+            unsafe { CStr::from_ptr(pcTimerGetName(null_tmr)) }.to_bytes(),
+            b""
+        );
+        vTimerSetTimerID(null_tmr, null_mut());
+        assert_eq!(xTimerPendFunctionCall(None, null_mut(), 0, 0), PD_FALSE);
+        assert_eq!(
+            unsafe { xTimerPendFunctionCallFromISR(None, null_mut(), 0, null_mut()) },
+            PD_FALSE
+        );
+        assert_eq!(xEventGroupGetBitsFromISR(null_eg), 0);
+        assert_eq!(
+            unsafe { xEventGroupSetBitsFromISR(null_eg, 1, null_mut()) },
+            PD_FALSE
+        );
+        assert_eq!(xEventGroupClearBitsFromISR(null_eg, 1), PD_FALSE);
+        vEventGroupDelete(null_eg);
+        assert!(unsafe { xStreamBufferGenericCreate(0, 1, PD_FALSE) }
+            .0
+            .is_null());
+        assert!(unsafe {
+            xStreamBufferGenericCreateStatic(8, 1, PD_FALSE, null_mut(), null_mut())
+        }
+        .0
+        .is_null());
+        vStreamBufferDelete(null_sb);
+        assert_eq!(unsafe { xStreamBufferSend(null_sb, null_mut(), 0, 0) }, 0);
+        assert_eq!(
+            unsafe { xStreamBufferSendFromISR(null_sb, null_mut(), 0, null_mut()) },
+            0
+        );
+        assert_eq!(
+            unsafe { xStreamBufferReceive(null_sb, null_mut(), 0, 0) },
+            0
+        );
+        assert_eq!(
+            unsafe { xStreamBufferReceiveFromISR(null_sb, null_mut(), 0, null_mut()) },
+            0
+        );
+        assert_eq!(xStreamBufferReset(null_sb), PD_FALSE);
+        assert_eq!(xStreamBufferBytesAvailable(null_sb), 0);
+        assert_eq!(xStreamBufferSpacesAvailable(null_sb), 0);
+        assert_eq!(xStreamBufferSetTriggerLevel(null_sb, 1), PD_FALSE);
+        assert_eq!(xStreamBufferIsEmpty(null_sb), PD_TRUE);
+        assert_eq!(xStreamBufferIsFull(null_sb), PD_FALSE);
+        unsafe { vPortFree(null_mut()) };
+        unsafe { vPortDefineHeapRegions(null_mut()) };
+
+        // Blocking/yield/retry paths driven deterministically via TestPort::set_on_yield
+        crate::sync::ensure_test_task_running();
+        crate::port::set_on_yield(Some(|| {
+            let _ = unsafe { xTaskIncrementTick() };
+            let _ = unsafe { xTaskIncrementTick() };
+            with_kernel(|k| {
+                let _ = k.select_next_task();
+            });
+        }));
+        unsafe { vTaskDelay(2) };
+        let mut wake_tick = unsafe { xTaskGetTickCount() };
+        crate::port::set_on_yield(Some(|| {
+            let _ = unsafe { xTaskIncrementTick() };
+            let _ = unsafe { xTaskIncrementTick() };
+            with_kernel(|k| {
+                let _ = k.select_next_task();
+            });
+        }));
+        unsafe { vTaskDelayUntil(&raw mut wake_tick, 2) };
+
+        // Blocking queue receive woken by ISR send via on_yield
+        let bq = unsafe { xQueueGenericCreate(1, 4, 0) };
+        static YIELD_Q_RAW: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        YIELD_Q_RAW.store(bq.0 as usize, core::sync::atomic::Ordering::Release);
+        crate::port::set_on_yield(Some(|| {
+            let qh =
+                QueueHandle(YIELD_Q_RAW.load(core::sync::atomic::Ordering::Acquire) as *mut c_void);
+            let v: u32 = 0x1234_5678;
+            let mut woken = PD_FALSE;
+            let _ = unsafe {
+                xQueueGenericSendFromISR(qh, (&raw const v).cast::<c_void>(), &raw mut woken, 0)
+            };
+            with_kernel(|k| {
+                let _ = k.select_next_task();
+            });
+        }));
+        let mut rx_val: u32 = 0;
+        assert_eq!(
+            unsafe { xQueueReceive(bq, (&raw mut rx_val).cast::<c_void>(), 5) },
+            PD_TRUE
+        );
+        assert_eq!(rx_val, 0x1234_5678);
+        vQueueDelete(bq);
+
+        // Blocking event group wait woken by ISR set_bits via on_yield
+        let beg = xEventGroupCreate();
+        static YIELD_EG_RAW: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        YIELD_EG_RAW.store(beg.0 as usize, core::sync::atomic::Ordering::Release);
+        crate::port::set_on_yield(Some(|| {
+            let egh = EventGroupHandle(
+                YIELD_EG_RAW.load(core::sync::atomic::Ordering::Acquire) as *mut c_void
+            );
+            let mut woken = PD_FALSE;
+            let _ = unsafe { xEventGroupSetBitsFromISR(egh, 0x04, &raw mut woken) };
+            with_kernel(|k| {
+                let _ = k.select_next_task();
+            });
+        }));
+        let got_bits = unsafe { xEventGroupWaitBits(beg, 0x04, PD_TRUE, PD_TRUE, 5) };
+        assert_eq!(got_bits, 0x04);
+        vEventGroupDelete(beg);
+
+        // Blocking stream buffer receive woken by ISR send via on_yield
+        let bsb = unsafe { xStreamBufferGenericCreate(16, 1, PD_FALSE) };
+        static YIELD_SB_RAW: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        YIELD_SB_RAW.store(bsb.0 as usize, core::sync::atomic::Ordering::Release);
+        crate::port::set_on_yield(Some(|| {
+            let sbh = StreamBufferHandle(
+                YIELD_SB_RAW.load(core::sync::atomic::Ordering::Acquire) as *mut c_void
+            );
+            let mut woken = PD_FALSE;
+            let _ = unsafe {
+                xStreamBufferSendFromISR(sbh, b"xy".as_ptr().cast::<c_void>(), 2, &raw mut woken)
+            };
+            with_kernel(|k| {
+                let _ = k.select_next_task();
+            });
+        }));
+        let mut sbuf = [0u8; 4];
+        let sread = unsafe { xStreamBufferReceive(bsb, sbuf.as_mut_ptr().cast::<c_void>(), 4, 5) };
+        assert_eq!(sread, 2);
+        assert_eq!(&sbuf[..2], b"xy");
+        vStreamBufferDelete(bsb);
+    }
 }

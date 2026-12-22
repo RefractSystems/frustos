@@ -24,6 +24,10 @@ pub type SemaphoreHandle = QueueHandle;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct EventGroupHandle(pub *mut c_void);
 
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct StreamBufferHandle(pub *mut c_void);
+
 pub const PD_FALSE: BaseType = 0;
 pub const PD_TRUE: BaseType = 1;
 pub const PD_PASS: BaseType = PD_TRUE;
@@ -38,16 +42,98 @@ pub struct StaticTask {
     pub opaque: [u32; 32],
 }
 
+impl StaticTask {
+    /// Creates a zero-initialized [`StaticTask`] buffer.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { opaque: [0; 32] }
+    }
+}
+
+impl Default for StaticTask {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Static storage block matching `FreeRTOS` `StaticQueue_t` / `StaticSemaphore_t` budget.
 #[repr(C, align(8))]
 pub struct StaticQueue {
     pub opaque: [u32; 24],
 }
 
+impl StaticQueue {
+    /// Creates a zero-initialized [`StaticQueue`] buffer.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { opaque: [0; 24] }
+    }
+}
+
+impl Default for StaticQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Static storage block matching `FreeRTOS` `StaticEventGroup_t` budget.
 #[repr(C, align(8))]
 pub struct StaticEventGroup {
     pub opaque: [u32; 8],
+}
+
+impl StaticEventGroup {
+    /// Creates a zero-initialized [`StaticEventGroup`] buffer.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { opaque: [0; 8] }
+    }
+}
+
+impl Default for StaticEventGroup {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Static storage block matching `FreeRTOS` `StaticTimer_t` budget.
+#[repr(C, align(8))]
+pub struct StaticTimer {
+    pub opaque: [u32; 6],
+}
+
+impl StaticTimer {
+    /// Creates a zero-initialized [`StaticTimer`] buffer.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { opaque: [0; 6] }
+    }
+}
+
+impl Default for StaticTimer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Static storage block matching `FreeRTOS` `StaticStreamBuffer_t` budget.
+#[repr(C, align(8))]
+pub struct StaticStreamBuffer {
+    pub opaque: [u32; 10],
+}
+
+impl StaticStreamBuffer {
+    /// Creates a zero-initialized [`StaticStreamBuffer`] buffer.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { opaque: [0; 10] }
+    }
+}
+
+impl Default for StaticStreamBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[cfg(test)]
@@ -65,5 +151,11 @@ mod tests {
         assert_eq!(size_of::<TickType>(), 4);
         assert_eq!(align_of::<StaticTask>(), 8);
         assert_eq!(align_of::<StaticQueue>(), 8);
+
+        let _t = StaticTask::default();
+        let _q = StaticQueue::default();
+        let _eg = StaticEventGroup::default();
+        let _tmr = StaticTimer::default();
+        let _sb = StaticStreamBuffer::default();
     }
 }

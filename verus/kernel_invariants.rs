@@ -92,6 +92,21 @@ pub proof fn lemma_heap_split_conserves_words(
 {
 }
 
+pub proof fn lemma_stream_message_framing_bounds(
+    msg_len: nat,
+    len_bytes: nat,
+    used: nat,
+    cap: nat,
+)
+    requires
+        len_bytes == 4nat,
+        used <= cap,
+        len_bytes + msg_len <= cap - used,
+    ensures
+        used + len_bytes + msg_len <= cap,
+{
+}
+
 pub fn main() {}
 
 } // verus!

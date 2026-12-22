@@ -12,13 +12,15 @@
 #define GPIO_PORTA_MODEL (GPIO_BASE + 0x004u)
 #define GPIO_PORTA_DOUT (GPIO_BASE + 0x010u)
 #define GPIO_PORTA_DIN (GPIO_BASE + 0x014u)
+#define GPIO_USART0_ROUTEEN (GPIO_BASE + 0x5ACu)
+#define GPIO_USART0_TXROUTE (GPIO_BASE + 0x5C4u)
 
 #define USART0_BASE 0x50058000u
 #define USART0_EN (USART0_BASE + 0x004u)
 #define USART0_CMD (USART0_BASE + 0x014u)
 #define USART0_TXDATA (USART0_BASE + 0x03Cu)
 
-#define EFR32MG21_CPU_HZ 64000000u
+#define EFR32MG21_CPU_HZ 20000000u
 #define EFR32MG21_TICK_HZ 1000u
 
 static inline void mmio_write(uint32_t addr, uint32_t val) {
@@ -31,6 +33,10 @@ static inline uint32_t mmio_read(uint32_t addr) {
 
 static void uart_init(void) {
   mmio_write(CMU_SYSCLKCTRL, 1u); /* FSRCO default system clock */
+  /* Route USART0 TX to PA05 (VCOM TX on BRD4180A) as push-pull output. */
+  mmio_write(GPIO_PORTA_MODEL, (4u << 0) | (4u << 20));
+  mmio_write(GPIO_USART0_TXROUTE, (5u << 16) | 0u);
+  mmio_write(GPIO_USART0_ROUTEEN, 1u << 4);
   mmio_write(USART0_EN, 1u);      /* EN.EN = 1 */
   mmio_write(USART0_CMD, 4u);     /* CMD.TXEN = 1 */
 }
@@ -97,8 +103,7 @@ static void default_handler(void) {
 
 int main(void) {
   uart_init();
-  /* Configure PA0 as push-pull output (MODEL.MODE0 = 4). */
-  mmio_write(GPIO_PORTA_MODEL, 4u);
+  /* PA0 already configured as push-pull output in uart_init (MODEL.MODE0 = 4). */
   mmio_write(GPIO_PORTA_DOUT, 0u);
 
   vPortConfigureSysTick(EFR32MG21_CPU_HZ, EFR32MG21_TICK_HZ);

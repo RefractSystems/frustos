@@ -1,16 +1,13 @@
-//! Pure-Rust `#![no_std]` FreeRTOS sync (mutex/semaphore) demo.
+//! Pure-Rust `#![no_std]` FreeRTOS sync (mutex/semaphore) demo using the safe `sync` veneer.
 
 #![no_std]
 
+use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_void};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::mem::MaybeUninit;
 
-use frustos::ffi::{
-    queue_receive_blocking, queue_send_blocking, vTaskDelay, vTaskStartScheduler, with_kernel,
-    xTaskCreate,
-};
-use frustos::kernel::GenHandle;
-use frustos::types::{UBaseType, PORT_MAX_DELAY};
+use frustos::sync::{start_scheduler, BinarySemaphore, Mutex, TaskContext, TaskHandle};
+use frustos::types::PORT_MAX_DELAY;
 
 unsafe extern "C" {
     fn board_init();
@@ -22,78 +19,90 @@ fn uart_puts(s: &[u8]) {
     unsafe { board_uart_puts(s.as_ptr().cast::<c_char>()) };
 }
 
-static SEM_RAW: AtomicU32 = AtomicU32::new(0);
-static MTX_RAW: AtomicU32 = AtomicU32::new(0);
+struct InitOnce<T>(UnsafeCell<MaybeUninit<T>>);
+
+// SAFETY: Initialized once in `main` before `start_scheduler` starts any tasks.
+unsafe impl<T: Sync> Sync for InitOnce<T> {}
+
+impl<T> InitOnce<T> {
+    const fn uninit() -> Self {
+        Self(UnsafeCell::new(MaybeUninit::uninit()))
+    }
+
+    unsafe fn init(&self, val: T) {
+        // SAFETY: Exclusive pre-scheduler initialization in `main`.
+        unsafe { (*self.0.get()).write(val) };
+    }
+
+    unsafe fn get(&self) -> &T {
+        // SAFETY: Initialized in `main` before any task runs.
+        unsafe { (*self.0.get()).assume_init_ref() }
+    }
+}
+
+static SEM: InitOnce<BinarySemaphore> = InitOnce::uninit();
+static MTX: InitOnce<Mutex<()>> = InitOnce::uninit();
 
 extern "C" fn high_task(_arg: *mut c_void) {
-    let sem = GenHandle::from_raw_u32(SEM_RAW.load(Ordering::Acquire)).expect("sem handle valid");
-    let mtx = GenHandle::from_raw_u32(MTX_RAW.load(Ordering::Acquire)).expect("mtx handle valid");
+    // SAFETY: Task entry point.
+    let ctx = unsafe { TaskContext::assume() };
+    // SAFETY: Initialized before `start_scheduler`.
+    let sem = unsafe { SEM.get() };
+    // SAFETY: Initialized before `start_scheduler`.
+    let mtx = unsafe { MTX.get() };
 
     uart_puts(b"HIGH_WAIT_SEM\n\0");
-    if queue_receive_blocking(sem, &mut [], PORT_MAX_DELAY) {
+    if sem.take(&ctx) {
         uart_puts(b"HIGH_GOT_SEM\n\0");
     }
-    if queue_receive_blocking(mtx, &mut [], PORT_MAX_DELAY) {
+    if let Some(_guard) = mtx.lock_timeout(&ctx, PORT_MAX_DELAY) {
         uart_puts(b"HIGH_GOT_MTX\n\0");
-        let _ = queue_send_blocking(mtx, &[], 0, false);
         uart_puts(b"SYNC_DONE\n\0");
     }
     loop {
-        // SAFETY: Delay is called from a running FreeRTOS task.
-        unsafe { vTaskDelay(100) };
+        ctx.delay(100);
     }
 }
 
 extern "C" fn low_task(_arg: *mut c_void) {
-    let sem = GenHandle::from_raw_u32(SEM_RAW.load(Ordering::Acquire)).expect("sem handle valid");
-    let mtx = GenHandle::from_raw_u32(MTX_RAW.load(Ordering::Acquire)).expect("mtx handle valid");
+    // SAFETY: Task entry point.
+    let ctx = unsafe { TaskContext::assume() };
+    // SAFETY: Initialized before `start_scheduler`.
+    let sem = unsafe { SEM.get() };
+    // SAFETY: Initialized before `start_scheduler`.
+    let mtx = unsafe { MTX.get() };
 
-    if queue_receive_blocking(mtx, &mut [], PORT_MAX_DELAY) {
+    if let Some(_guard) = mtx.lock_timeout(&ctx, PORT_MAX_DELAY) {
         uart_puts(b"LOW_LOCK\n\0");
-        let _ = queue_send_blocking(sem, &[], 0, false);
+        let _ = sem.give(&ctx);
         uart_puts(b"LOW_UNLOCK\n\0");
-        let _ = queue_send_blocking(mtx, &[], 0, false);
     }
     loop {
-        // SAFETY: Delay is called from a running FreeRTOS task.
-        unsafe { vTaskDelay(100) };
+        ctx.delay(100);
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn main() -> i32 {
+pub extern "C" fn main() -> ! {
     // SAFETY: Hardware init runs once before scheduler startup.
     unsafe { board_init() };
 
-    let sem = with_kernel(|k| k.create_binary_semaphore().expect("create binary sem"));
-    let mtx = with_kernel(|k| k.create_mutex().expect("create mutex"));
-    SEM_RAW.store(sem.to_raw_u32(), Ordering::Release);
-    MTX_RAW.store(mtx.to_raw_u32(), Ordering::Release);
+    // SAFETY: Exclusive pre-scheduler initialization context.
+    let ctx = unsafe { TaskContext::assume() };
+    let sem = BinarySemaphore::new(&ctx).expect("create binary sem");
+    let mtx = Mutex::new(&ctx, ()).expect("create mutex");
 
-    if queue_send_blocking(sem, &[], 0, false) && queue_receive_blocking(sem, &mut [], 0) {
+    if sem.give(&ctx) && sem.try_take(&ctx) {
         uart_puts(b"SEM_OK\n\0");
     }
 
-    // SAFETY: Task entry points and static names are valid for the lifetime of the scheduler.
+    // SAFETY: Initialized once before `start_scheduler` launches tasks.
     unsafe {
-        let _ = xTaskCreate(
-            Some(high_task),
-            c"HIGH".as_ptr(),
-            256,
-            core::ptr::null_mut(),
-            2 as UBaseType,
-            core::ptr::null_mut(),
-        );
-        let _ = xTaskCreate(
-            Some(low_task),
-            c"LOW".as_ptr(),
-            256,
-            core::ptr::null_mut(),
-            1 as UBaseType,
-            core::ptr::null_mut(),
-        );
-        vTaskStartScheduler();
+        SEM.init(sem);
+        MTX.init(mtx);
     }
 
-    0
+    let _ = TaskHandle::spawn(&ctx, b"HIGH", 256, 2, high_task).expect("spawn high");
+    let _ = TaskHandle::spawn(&ctx, b"LOW", 256, 1, low_task).expect("spawn low");
+    start_scheduler(ctx);
 }

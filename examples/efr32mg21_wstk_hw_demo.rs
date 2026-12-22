@@ -145,10 +145,7 @@ extern "C" fn lcd_task(_arg: *mut c_void) {
 pub extern "C" fn main() -> i32 {
     /* Configure PA00, PC00 (MOSI), PC02 (CLK), PC03 (SCS), PD04 (DISP_ENABLE) as push-pull outputs. */
     mmio_write(GPIO_PORTA_MODEL, 4 << 0);
-    mmio_write(
-        GPIO_PORTC_MODEL,
-        (4 << 0) | (4 << 8) | (4 << 12),
-    );
+    mmio_write(GPIO_PORTC_MODEL, (4 << 0) | (4 << 8) | (4 << 12));
     mmio_write(GPIO_PORTD_MODEL, 4 << 16);
 
     mmio_write(GPIO_PORTC_DOUT, 0);

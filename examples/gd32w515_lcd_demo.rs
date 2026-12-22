@@ -2,9 +2,9 @@
 //! for `gigadevice/gd32w515`.
 //!
 //! Unlike `tests/gd32w515_rs_guest.c` (which compiles a C guest against
-//! `frustos`'s C-ABI staticlib), this example writes the vector table,
+//! `freertos-rs`'s C-ABI staticlib), this example writes the vector table,
 //! `Reset_Handler`, peripheral MMIO drivers, and FreeRTOS tasks directly in
-//! `#![no_std]` Rust using `frustos`.
+//! `#![no_std]` Rust using `freertos_rs`.
 
 #![no_std]
 
@@ -22,15 +22,19 @@ use frustos::types::{UBaseType, PORT_MAX_DELAY};
 /* GD32W515 peripheral bases (SVD-derived). */
 const RCU_BASE: u32 = 0x4002_3800;
 const RCU_AHB1EN: u32 = RCU_BASE + 0x30;
+const RCU_APB1EN: u32 = RCU_BASE + 0x40;
 const RCU_APB2EN: u32 = RCU_BASE + 0x44;
 
 const USART0_BASE: u32 = 0x4000_4800;
 const USART0_CTL0: u32 = USART0_BASE + 0x00;
+const USART0_BAUD: u32 = USART0_BASE + 0x0C;
 const USART0_TDATA: u32 = USART0_BASE + 0x28;
 
 const GPIOA_BASE: u32 = 0x4002_0000;
 const GPIOA_CTL: u32 = GPIOA_BASE + 0x00;
 const GPIOA_BOP: u32 = GPIOA_BASE + 0x18;
+const GPIOA_AFSEL0: u32 = GPIOA_BASE + 0x20;
+const GPIOA_AFSEL1: u32 = GPIOA_BASE + 0x24;
 const GPIOA_BC: u32 = GPIOA_BASE + 0x28;
 
 const GPIOB_BASE: u32 = 0x4002_0400;
@@ -45,10 +49,10 @@ const SPI0_STAT: u32 = SPI0_BASE + 0x08;
 const SPI0_DATA: u32 = SPI0_BASE + 0x0C;
 
 const PIN_NSS: u32 = 1 << 4; /* PA4 */
-const PIN_DC: u32 = 1 << 5; /* PA5 */
-const PIN_BLK: u32 = 1 << 7; /* PA7 */
-const PIN_RES: u32 = 1 << 1; /* PB1 */
+const PIN_DC: u32 = 1 << 6; /* PA6 */
 const PIN_LED: u32 = 1 << 0; /* PB0 */
+const PIN_RES: u32 = 1 << 1; /* PB1 */
+const PIN_BLK: u32 = 1 << 2; /* PB2 */
 
 /* ST7735S commands (matching assets/parts/sitronix/vendor/display_st7735r.h). */
 const ST7735_RDDID: u8 = 0x04;
@@ -222,36 +226,44 @@ extern "C" fn task_b(_arg: *mut c_void) {
         unsafe { vTaskDelay(2) };
     }
 
-    let mut led_on = false;
     loop {
-        led_on = !led_on;
-        if led_on {
-            mmio_write(GPIOB_BOP, PIN_LED);
-        } else {
-            mmio_write(GPIOB_BC, PIN_LED);
-        }
         // SAFETY: Delay called from running FreeRTOS task.
-        unsafe { vTaskDelay(250) };
+        unsafe { vTaskDelay(100) };
     }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> i32 {
-    /* Enable GPIOA/GPIOB and keep SRAM0..3 clocks enabled in RCU_AHB1EN. */
-    let ahb1en = mmio_read(RCU_AHB1EN);
-    mmio_write(RCU_AHB1EN, ahb1en | 0x000F_0003);
-    let apb2en = mmio_read(RCU_APB2EN);
-    mmio_write(RCU_APB2EN, apb2en | 0x0000_5000);
+    /* Enable GPIOA/GPIOB (preserving SRAM0..3EN) and USART0 (APB1EN) / SPI0 (APB2EN) clocks. */
+    mmio_write(RCU_AHB1EN, mmio_read(RCU_AHB1EN) | 0x000F_0003);
+    mmio_write(RCU_APB1EN, mmio_read(RCU_APB1EN) | (1 << 18));
+    mmio_write(RCU_APB2EN, mmio_read(RCU_APB2EN) | (1 << 12));
 
+    /* Configure PA4 (NSS) & PA6 (DC) as outputs, PA5 (SCK) & PA7 (MOSI) as AF5, PA9 (USART0_TX) as AF7, preserving SWD. */
+    let gpioa_af0 =
+        (mmio_read(GPIOA_AFSEL0) & !((0xF << 20) | (0xF << 28))) | (5 << 20) | (5 << 28);
+    mmio_write(GPIOA_AFSEL0, gpioa_af0);
+    let gpioa_af1 = (mmio_read(GPIOA_AFSEL1) & !(0xF << 4)) | (7 << 4);
+    mmio_write(GPIOA_AFSEL1, gpioa_af1);
+    let gpioa_ctl = (mmio_read(GPIOA_CTL)
+        & !((0b11 << 8) | (0b11 << 10) | (0b11 << 12) | (0b11 << 14) | (0b11 << 18)))
+        | (0b01 << 8)
+        | (0b10 << 10)
+        | (0b01 << 12)
+        | (0b10 << 14)
+        | (0b10 << 18);
+    mmio_write(GPIOA_CTL, gpioa_ctl);
+
+    let gpiob_ctl = (mmio_read(GPIOB_CTL) & !((0b11 << 0) | (0b11 << 2) | (0b11 << 4)))
+        | (0b01 << 0)
+        | (0b01 << 2)
+        | (0b01 << 4);
+    mmio_write(GPIOB_CTL, gpiob_ctl);
+    mmio_write(GPIOB_BOP, PIN_RES | PIN_BLK);
+    mmio_write(GPIOA_BOP, PIN_NSS);
+
+    mmio_write(USART0_BAUD, 139); /* 16 MHz / 115200 */
     mmio_write(USART0_CTL0, 0x09); /* UEN | TEN */
-
-    /* Configure PA4/PA5/PA7 and PB0/PB1 as outputs via RMW (preserving SWD PA13/PA14); deassert RES/NSS, enable BLK. */
-    let gpioa_ctl = mmio_read(GPIOA_CTL) & !((0b11 << 8) | (0b11 << 10) | (0b11 << 14));
-    mmio_write(GPIOA_CTL, gpioa_ctl | (1 << 8) | (1 << 10) | (1 << 14));
-    let gpiob_ctl = mmio_read(GPIOB_CTL) & !((0b11 << 0) | (0b11 << 2));
-    mmio_write(GPIOB_CTL, gpiob_ctl | (1 << 0) | (1 << 2));
-    mmio_write(GPIOB_BOP, PIN_RES);
-    mmio_write(GPIOA_BOP, PIN_NSS | PIN_BLK);
 
     /* SPI0 master, 8-bit, SWNSSEN=1/SWNSS=1, NSSDRV=0 */
     mmio_write(SPI0_CTL1, 0);

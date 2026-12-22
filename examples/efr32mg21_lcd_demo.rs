@@ -1,9 +1,10 @@
 //! Pure-Rust `#![no_std]` FreeRTOS Cortex-M33 + Sharp LS013B7DH03 128x128 SPI Memory LCD
 //! demo for `silabs/efr32mg21` (EFR32xG21/MG21 WSTK + BRD4001A, `T-17208`).
 //!
-//! Renders a 128x128 1bpp `"VirtMCU"` banner over `USART0` synchronous SPI (`CTRL.SYNC=1`,
-//! LSB-first `CTRL.MSBF=0`) with GPIO control lines `PA00` (`DISP`), `PC03` (`SCS`, active high),
-//! and `PD04` (`EXTCOMIN`), while logging `SysTick`/`PendSV` task switches on `USART1` UART.
+//! Renders a 128x128 1bpp `"FRustOS"` banner over `USART0` synchronous SPI (`CTRL.SYNC=1`,
+//! LSB-first `CTRL.MSBF=0`, `CLKDIV=0x1000` for <= 1.1 MHz SCLK) with WSTK BRD4180A GPIO
+//! control lines `PD04` (`DISP_ENABLE`), `PC03` (`SCS`, active high), and `PA00` (`EXTCOMIN`),
+//! while logging `SysTick`/`PendSV` task switches on `USART1` UART.
 
 #![no_std]
 
@@ -29,12 +30,18 @@ const GPIO_PORTC_MODEL: u32 = GPIO_BASE + 0x064;
 const GPIO_PORTC_DOUT: u32 = GPIO_BASE + 0x070;
 const GPIO_PORTD_MODEL: u32 = GPIO_BASE + 0x094;
 const GPIO_PORTD_DOUT: u32 = GPIO_BASE + 0x0A0;
+const GPIO_USART0_ROUTEEN: u32 = GPIO_BASE + 0x5AC;
+const GPIO_USART0_CLKROUTE: u32 = GPIO_BASE + 0x5C0;
+const GPIO_USART0_TXROUTE: u32 = GPIO_BASE + 0x5C4;
+const GPIO_USART1_ROUTEEN: u32 = GPIO_BASE + 0x5CC;
+const GPIO_USART1_TXROUTE: u32 = GPIO_BASE + 0x5E4;
 
 const USART0_BASE: u32 = 0x5005_8000;
 const USART0_EN: u32 = USART0_BASE + 0x004;
 const USART0_CTRL: u32 = USART0_BASE + 0x008;
 const USART0_CMD: u32 = USART0_BASE + 0x014;
 const USART0_STATUS: u32 = USART0_BASE + 0x018;
+const USART0_CLKDIV: u32 = USART0_BASE + 0x01C;
 const USART0_TXDATA: u32 = USART0_BASE + 0x03C;
 
 const USART1_BASE: u32 = 0x5005_C000;
@@ -50,10 +57,10 @@ const USART_CMD_MASTEREN: u32 = 1 << 4;
 const USART_STATUS_TXC: u32 = 1 << 5;
 const USART_STATUS_TXBL: u32 = 1 << 6;
 
-/* WSTK BRD4001A Memory LCD control pins. */
-const PIN_DISP: u32 = 1 << 0; /* PA00 */
+/* WSTK BRD4001A + BRD4180A Memory LCD control pins. */
+const PIN_EXTCOMIN: u32 = 1 << 0; /* PA00 */
 const PIN_SCS: u32 = 1 << 3; /* PC03 */
-const PIN_EXTCOMIN: u32 = 1 << 4; /* PD04 */
+const PIN_DISP: u32 = 1 << 4; /* PD04 (DISP_ENABLE) */
 
 /* Sharp LS013B7DH03 commands (assets/parts/sharp/vendor/ls0xx.c). */
 const LS0XX_CMD_WRITE: u8 = 0x01;
@@ -61,29 +68,30 @@ const LS0XX_CMD_CLEAR: u8 = 0x04;
 const LCD_WIDTH_BYTES: usize = 16; /* 128 px / 8 */
 const LCD_HEIGHT: usize = 128;
 
-const EFR32MG21_CPU_HZ: u32 = 64_000_000;
+/* CMU_SYSCLKCTRL = 1 selects FSRCO (20 MHz). */
+const EFR32MG21_CPU_HZ: u32 = 20_000_000;
 const EFR32MG21_TICK_HZ: u32 = 1000;
 
 static SPI_MTX_RAW: AtomicU32 = AtomicU32::new(0);
 static ROUND_SEM_RAW: AtomicU32 = AtomicU32::new(0);
 
-/* 5x7 font glyphs (column-major, LSB = top row) for "VirtMCU". */
-const GLYPH_V_UPPER: [u8; 5] = [0x1F, 0x20, 0x40, 0x20, 0x1F];
-const GLYPH_I_LOWER: [u8; 5] = [0x00, 0x44, 0x7D, 0x40, 0x00];
-const GLYPH_R_LOWER: [u8; 5] = [0x7C, 0x08, 0x04, 0x04, 0x08];
+/* 5x7 font glyphs (column-major, LSB = top row) for "FRustOS". */
+const GLYPH_F_UPPER: [u8; 5] = [0x7F, 0x09, 0x09, 0x09, 0x01];
+const GLYPH_R_UPPER: [u8; 5] = [0x7F, 0x09, 0x19, 0x29, 0x46];
+const GLYPH_U_LOWER: [u8; 5] = [0x3C, 0x40, 0x40, 0x20, 0x7C];
+const GLYPH_S_LOWER: [u8; 5] = [0x48, 0x54, 0x54, 0x54, 0x24];
 const GLYPH_T_LOWER: [u8; 5] = [0x04, 0x3F, 0x44, 0x40, 0x20];
-const GLYPH_M_UPPER: [u8; 5] = [0x7F, 0x02, 0x0C, 0x02, 0x7F];
-const GLYPH_C_UPPER: [u8; 5] = [0x3E, 0x41, 0x41, 0x41, 0x22];
-const GLYPH_U_UPPER: [u8; 5] = [0x3F, 0x40, 0x40, 0x40, 0x3F];
+const GLYPH_O_UPPER: [u8; 5] = [0x3E, 0x41, 0x41, 0x41, 0x3E];
+const GLYPH_S_UPPER: [u8; 5] = [0x46, 0x49, 0x49, 0x49, 0x31];
 
 const BANNER_GLYPHS: [[u8; 5]; 7] = [
-    GLYPH_V_UPPER,
-    GLYPH_I_LOWER,
-    GLYPH_R_LOWER,
+    GLYPH_F_UPPER,
+    GLYPH_R_UPPER,
+    GLYPH_U_LOWER,
+    GLYPH_S_LOWER,
     GLYPH_T_LOWER,
-    GLYPH_M_UPPER,
-    GLYPH_C_UPPER,
-    GLYPH_U_UPPER,
+    GLYPH_O_UPPER,
+    GLYPH_S_UPPER,
 ];
 
 #[inline(always)]
@@ -121,7 +129,7 @@ fn lcd_clear_screen() {
     mmio_write(GPIO_PORTC_DOUT, 0);
 }
 
-/// Computes the 16-byte LSB-first row for a `"VirtMCU"` banner centered at 2x scale
+/// Computes the 16-byte LSB-first row for a `"FRustOS"` banner centered at 2x scale
 /// inside a 1px black border on white background (1 = white, 0 = black).
 fn build_banner_row(y: usize) -> [u8; LCD_WIDTH_BYTES] {
     let mut row = [0xFFu8; LCD_WIDTH_BYTES];
@@ -178,7 +186,7 @@ extern "C" fn task_a(_arg: *mut c_void) {
                 lcd_write_row((y + 1) as u8, &row);
             }
         } else {
-            /* Underline accent beneath "VirtMCU" on round 1. */
+            /* Underline accent beneath "FRustOS" on round 1. */
             let mut accent = [0xFFu8; LCD_WIDTH_BYTES];
             accent[0] &= !0x03;
             accent[LCD_WIDTH_BYTES - 1] &= !0xC0;
@@ -217,9 +225,9 @@ extern "C" fn task_b(_arg: *mut c_void) {
         let _ = queue_receive_blocking(sem, &mut [], PORT_MAX_DELAY);
         let _ = queue_receive_blocking(mtx, &mut [], PORT_MAX_DELAY);
 
-        /* Pulse EXTCOMIN (PD04) to invert LCD VCOM polarity. */
-        mmio_write(GPIO_PORTD_DOUT, PIN_EXTCOMIN);
-        mmio_write(GPIO_PORTD_DOUT, 0);
+        /* Pulse EXTCOMIN (PA00) to invert LCD VCOM polarity. */
+        mmio_write(GPIO_PORTA_DOUT, PIN_EXTCOMIN);
+        mmio_write(GPIO_PORTA_DOUT, 0);
 
         // SAFETY: Critical section around UART log line from task context.
         unsafe { vTaskEnterCritical() };
@@ -248,23 +256,31 @@ pub extern "C" fn main() -> i32 {
     mmio_write(USART1_EN, USART_EN_EN);
     mmio_write(USART1_CMD, USART_CMD_TXEN);
 
-    /* Configure PA00 (DISP), PC03 (SCS), PD04 (EXTCOMIN) as push-pull outputs. */
-    mmio_write(GPIO_PORTA_MODEL, 4 << 0);
-    mmio_write(GPIO_PORTC_MODEL, 4 << 12);
+    /* Configure PA00 (EXTCOMIN) + PA05 (USART1_TX), PC00/PC02/PC03 (MOSI/CLK/SCS), PD04 (DISP_ENABLE) as push-pull outputs. */
+    mmio_write(GPIO_PORTA_MODEL, (4 << 0) | (4 << 20));
+    mmio_write(GPIO_PORTC_MODEL, (4 << 0) | (4 << 8) | (4 << 12));
     mmio_write(GPIO_PORTD_MODEL, 4 << 16);
+    mmio_write(GPIO_PORTA_DOUT, 0);
     mmio_write(GPIO_PORTC_DOUT, 0);
-    mmio_write(GPIO_PORTD_DOUT, 0);
-    mmio_write(GPIO_PORTA_DOUT, PIN_DISP);
+    mmio_write(GPIO_PORTD_DOUT, PIN_DISP);
 
-    /* Configure USART0 as synchronous SPI master (LSB-first, CTRL.MSBF = 0). */
+    /* Route USART0 (PC02 CLK, PC00 TX/MOSI) and USART1 (PA05 TX) in GPIO. */
+    mmio_write(GPIO_USART0_CLKROUTE, (2 << 16) | 2);
+    mmio_write(GPIO_USART0_TXROUTE, 2);
+    mmio_write(GPIO_USART0_ROUTEEN, (1 << 3) | (1 << 4));
+    mmio_write(GPIO_USART1_TXROUTE, (5 << 16) | 0);
+    mmio_write(GPIO_USART1_ROUTEEN, 1 << 4);
+
+    /* Configure USART0 as synchronous SPI master (LSB-first, CTRL.MSBF = 0, SCLK <= 1.1 MHz). */
     mmio_write(USART0_EN, USART_EN_EN);
     mmio_write(USART0_CTRL, USART_CTRL_SYNC);
+    mmio_write(USART0_CLKDIV, 0x1000);
     mmio_write(
         USART0_CMD,
         USART_CMD_RXEN | USART_CMD_TXEN | USART_CMD_MASTEREN,
     );
 
-    // SAFETY: Configures SysTick reload for 64 MHz EFR32MG21 before scheduler start.
+    // SAFETY: Configures SysTick reload for 20 MHz FSRCO before scheduler start.
     unsafe { vPortConfigureSysTick(EFR32MG21_CPU_HZ, EFR32MG21_TICK_HZ) };
     uart_puts(b"EFR32MG21_LCD_CM33_BOOT\n");
 

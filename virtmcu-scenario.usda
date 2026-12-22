@@ -6,7 +6,7 @@
 
 def Scope "scenario"
 {
-    custom string name = "frustos_nrf52840_parity"
+    custom string name = "freertos_rs_nrf52840_parity"
     custom string world = "worlds/freertos_nrf52840_mcu.usda"
     custom int64 timeout_vtime_ms = 150
     custom int64 quantum_ns = 1000000

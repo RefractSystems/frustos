@@ -1,5 +1,5 @@
 //! Feature-gated (`--features kani` / `cfg(kani)`) bounded model-checking
-//! proofs for `frustos` unsafe/FFI wrappers, handle encoding, heap
+//! proofs for `freertos-rs` unsafe/FFI wrappers, handle encoding, heap
 //! partitioning, queue ring arithmetic, and intrusive index lists.
 
 #[cfg(kani)]
@@ -132,5 +132,29 @@ mod kani_proofs {
         // SAFETY: Null C-string pointer returns zeroed 16-byte buffer safely.
         let empty = unsafe { cstr_bytes(core::ptr::null()) };
         kani::assert(empty == [0u8; 16], "null C string produces zeroed name");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn verify_stream_buffer_ring_bounds_and_framing() {
+        use crate::stream_buffer::{StreamBufferSlot, MESSAGE_LENGTH_BYTES};
+        let mut sb = StreamBufferSlot::empty();
+        sb.occupied = true;
+        sb.is_message_buffer = true;
+        sb.capacity = 12;
+
+        let b0: u8 = kani::any();
+        let b1: u8 = kani::any();
+        let ok = sb.send_message(&[b0, b1]);
+        kani::assert(ok, "2-byte message fits in 12-byte message buffer");
+        kani::assert(
+            sb.bytes_available() == MESSAGE_LENGTH_BYTES + 2,
+            "length header + payload accounted",
+        );
+        let mut out = [0u8; 4];
+        let rx = sb.receive_message(&mut out);
+        kani::assert(rx == Some(2), "message length preserved");
+        kani::assert(out[0] == b0 && out[1] == b1, "payload preserved");
+        kani::assert(sb.is_empty(), "buffer drained");
     }
 }

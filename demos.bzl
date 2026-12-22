@@ -1,4 +1,4 @@
-"""Parameterized Bazel macros for frustos pure-Rust demos and C-vs-Rust parity ELFs."""
+"""Parameterized Bazel macros for freertos-rs pure-Rust demos and C-vs-Rust parity ELFs."""
 
 load(":embedded.bzl", "embedded_staticlib")
 
@@ -11,13 +11,13 @@ _COMMON_C_FLAGS = "-Os -g -ffreestanding -ffunction-sections -fdata-sections -no
 def _pure_rs_demo(name):
     src = "examples/{}.rs".format(name)
     for suffix, rlib, plat in [
-        ("thumbv7em", ":frustos_thumbv7em_rlib", ":nrf52840_platform"),
-        ("riscv32", ":frustos_riscv32_rlib", ":esp32c6_platform"),
+        ("thumbv7em", ":freertos_rs_thumbv7em_rlib", ":nrf52840_platform"),
+        ("riscv32", ":freertos_rs_riscv32_rlib", ":esp32c6_platform"),
     ]:
         embedded_staticlib(
             name = "{}_pure_rs_{}".format(name, suffix),
             crate_name = name,
-            externs = {rlib: "frustos"},
+            externs = {rlib: "freertos_rs"},
             out_name = "lib{}_{}.a".format(name, suffix),
             root_src = src,
             srcs = [src],
@@ -102,7 +102,7 @@ def _parity_elfs(prefix, arch, guest_o, c_lib, extra_rs_deps = None, c_extra_dep
     board_o = ":queue_demo_nrf52840_board.o" if is_arm else ":queue_demo_esp32c6_board.o"
     stubs_o = ":queue_demo_nrf52840_stubs.o" if is_arm else ":queue_demo_esp32c6_stubs.o"
     board_fix = "//tests/fixtures/guest_apps/freertos_nrf52840:fixtures" if is_arm else "//tests/fixtures/guest_apps/esp32c6_freertos_demo:fixtures"
-    rs_lib = ":frustos_thumbv7em" if is_arm else ":frustos_riscv32"
+    rs_lib = ":freertos_rs_thumbv7em" if is_arm else ":freertos_rs_riscv32"
     pure_lib = ":{}_demo_pure_rs_{}".format(prefix, "thumbv7em" if is_arm else "riscv32")
     extra_rs = extra_rs_deps or []
     c_extra = c_extra_deps or []
@@ -114,16 +114,16 @@ def _parity_elfs(prefix, arch, guest_o, c_lib, extra_rs_deps = None, c_extra_dep
     ]:
         obj_locs = " ".join(["$(location {})".format(o) for o in [board_o, stubs_o] + objs + [klib]])
         native.genrule(
-            name = "frustos_{}_{}_{}_elf".format(prefix, "nrf52840" if is_arm else "esp32c6", variant),
+            name = "freertos_rs_{}_{}_{}_elf".format(prefix, "nrf52840" if is_arm else "esp32c6", variant),
             srcs = [board_o, stubs_o, board_fix, klib] + deps,
-            outs = ["frustos_{}_{}_{}.elf".format(prefix, "nrf52840" if is_arm else "esp32c6", variant)],
+            outs = ["freertos_rs_{}_{}_{}.elf".format(prefix, "nrf52840" if is_arm else "esp32c6", variant)],
             cmd = """
                 set -euo pipefail
                 clang """ + cc_flags + """ """ + obj_locs + """ -o $@
             """,
         )
 
-def frustos_pure_rs_demos():
+def freertos_rs_pure_rs_demos():
     """Declares pure-Rust no_std staticlib targets for all parity demos."""
     for name in [
         "queue_demo",
@@ -136,7 +136,7 @@ def frustos_pure_rs_demos():
     ]:
         _pure_rs_demo(name)
 
-def frustos_parity_elfs():
+def freertos_rs_parity_elfs():
     """Declares C-oracle archives, guest objects, and parity ELFs for nRF52840 and ESP32-C6."""
     native.genrule(
         name = "prio_inherit_guest_objs",
@@ -157,13 +157,13 @@ def frustos_parity_elfs():
         """,
     )
     for variant, klib in [
-        ("rs", ":frustos_thumbv7em"),
+        ("rs", ":freertos_rs_thumbv7em"),
         ("c", "//tests/fixtures/guest_apps/freertos_nrf52840_3node_relay:freertos_c_a"),
     ]:
         native.genrule(
-            name = "frustos_prio_inherit_{}_elf".format(variant),
+            name = "freertos_rs_prio_inherit_{}_elf".format(variant),
             srcs = [":prio_inherit_guest_objs", "//tests/fixtures/guest_apps/freertos_nrf52840:fixtures", klib],
-            outs = ["frustos_prio_inherit_{}.elf".format(variant)],
+            outs = ["freertos_rs_prio_inherit_{}.elf".format(variant)],
             cmd = """
                 set -euo pipefail
                 clang """ + _ARM_CFLAGS + " " + _ARM_LD + """ $(locations :prio_inherit_guest_objs) $(location """ + klib + """) -o $@
@@ -320,8 +320,8 @@ def frustos_parity_elfs():
     _guest_obj("cycle_bench_nrf52840_guest_o", "arm", "tests/cycle_bench_guest.c", ["include/FreeRTOS.h", "include/task.h"])
     _guest_obj("cycle_bench_esp32c6_guest_o", "rv32", "tests/cycle_bench_guest.c", ["include/FreeRTOS.h", "include/task.h"])
     for arch, board, guest_o, c_lib, rs_lib in [
-        ("arm", "nrf52840", ":cycle_bench_nrf52840_guest_o", "//tests/fixtures/guest_apps/freertos_nrf52840_3node_relay:freertos_c_a", ":frustos_thumbv7em"),
-        ("rv32", "esp32c6", ":cycle_bench_esp32c6_guest_o", ":freertos_c_riscv32_a", ":frustos_riscv32"),
+        ("arm", "nrf52840", ":cycle_bench_nrf52840_guest_o", "//tests/fixtures/guest_apps/freertos_nrf52840_3node_relay:freertos_c_a", ":freertos_rs_thumbv7em"),
+        ("rv32", "esp32c6", ":cycle_bench_esp32c6_guest_o", ":freertos_c_riscv32_a", ":freertos_rs_riscv32"),
     ]:
         is_arm = arch == "arm"
         cc_flags = (_ARM_CFLAGS + " " + _ARM_LD) if is_arm else (_RV32_CFLAGS + " " + _RV32_LD)
@@ -331,9 +331,9 @@ def frustos_parity_elfs():
         for variant, klib in [("c", c_lib), ("rs", rs_lib)]:
             obj_locs = " ".join(["$(location {})".format(o) for o in [board_o, stubs_o, guest_o, klib]])
             native.genrule(
-                name = "frustos_cycle_bench_{}_{}_elf".format(board, variant),
+                name = "freertos_rs_cycle_bench_{}_{}_elf".format(board, variant),
                 srcs = [board_o, stubs_o, board_fix, guest_o, klib],
-                outs = ["frustos_cycle_bench_{}_{}.elf".format(board, variant)],
+                outs = ["freertos_rs_cycle_bench_{}_{}.elf".format(board, variant)],
                 cmd = """
                     set -euo pipefail
                     clang """ + cc_flags + """ """ + obj_locs + """ -o $@
@@ -343,8 +343,8 @@ def frustos_parity_elfs():
     _guest_obj("stale_handle_nrf52840_guest_o", "arm", "tests/stale_handle_guest.c", ["include/FreeRTOS.h", "include/queue.h", "include/task.h"])
     _guest_obj("stale_handle_esp32c6_guest_o", "rv32", "tests/stale_handle_guest.c", ["include/FreeRTOS.h", "include/queue.h", "include/task.h"])
     for arch, board, guest_o, rs_lib in [
-        ("arm", "nrf52840", ":stale_handle_nrf52840_guest_o", ":frustos_thumbv7em"),
-        ("rv32", "esp32c6", ":stale_handle_esp32c6_guest_o", ":frustos_riscv32"),
+        ("arm", "nrf52840", ":stale_handle_nrf52840_guest_o", ":freertos_rs_thumbv7em"),
+        ("rv32", "esp32c6", ":stale_handle_esp32c6_guest_o", ":freertos_rs_riscv32"),
     ]:
         is_arm = arch == "arm"
         cc_flags = (_ARM_CFLAGS + " " + _ARM_LD) if is_arm else (_RV32_CFLAGS + " " + _RV32_LD)
@@ -353,24 +353,24 @@ def frustos_parity_elfs():
         board_fix = "//tests/fixtures/guest_apps/freertos_nrf52840:fixtures" if is_arm else "//tests/fixtures/guest_apps/esp32c6_freertos_demo:fixtures"
         obj_locs = " ".join(["$(location {})".format(o) for o in [board_o, stubs_o, guest_o, rs_lib]])
         native.genrule(
-            name = "frustos_stale_handle_{}_rs_elf".format(board),
+            name = "freertos_rs_stale_handle_{}_rs_elf".format(board),
             srcs = [board_o, stubs_o, board_fix, guest_o, rs_lib],
-            outs = ["frustos_stale_handle_{}_rs.elf".format(board)],
+            outs = ["freertos_rs_stale_handle_{}_rs.elf".format(board)],
             cmd = """
                 set -euo pipefail
                 clang """ + cc_flags + """ """ + obj_locs + """ -o $@
             """,
         )
 
-def frustos_extra_elfs():
+def freertos_rs_extra_elfs():
     """Additional MCU demo ELF genrules kept out of BUILD.bazel to stay under the 500-line cap."""
     native.genrule(
-        name = "frustos_gd32w515_lcd_rust_elf",
+        name = "freertos_rs_gd32w515_lcd_rust_elf",
         srcs = [
             ":gd32w515_lcd_demo_pure_rs_thumbv8m",
             "tests/gd32w515.ld",
         ],
-        outs = ["frustos_gd32w515_lcd_rust.elf"],
+        outs = ["freertos_rs_gd32w515_lcd_rust.elf"],
         cmd = """
             set -euo pipefail
             clang --target=arm-none-eabi -mcpu=cortex-m33 -mthumb -mfloat-abi=softfp -mfpu=fpv5-sp-d16 \
@@ -382,15 +382,15 @@ def frustos_extra_elfs():
     )
 
     native.genrule(
-        name = "frustos_nrf9160_elf",
+        name = "freertos_rs_nrf9160_elf",
         srcs = [
-            ":frustos_thumbv8m",
+            ":freertos_rs_thumbv8m",
             "include/FreeRTOS.h",
             "include/task.h",
             "tests/nrf9160.ld",
             "tests/nrf9160_rs_guest.c",
         ],
-        outs = ["frustos_nrf9160.elf"],
+        outs = ["freertos_rs_nrf9160.elf"],
         cmd = """
             set -euo pipefail
             clang --target=arm-none-eabi -mcpu=cortex-m33 -mthumb -mfloat-abi=softfp -mfpu=fpv5-sp-d16 \
@@ -399,21 +399,21 @@ def frustos_extra_elfs():
                 -fuse-ld=lld -T$(location tests/nrf9160.ld) \
                 -Wl,--gc-sections \
                 $(location tests/nrf9160_rs_guest.c) \
-                $(location :frustos_thumbv8m) \
+                $(location :freertos_rs_thumbv8m) \
                 -o $@
         """,
     )
 
     native.genrule(
-        name = "frustos_stm32f030_elf",
+        name = "freertos_rs_stm32f030_elf",
         srcs = [
-            ":frustos_thumbv6m",
+            ":freertos_rs_thumbv6m",
             "include/FreeRTOS.h",
             "include/task.h",
             "tests/stm32f030.ld",
             "tests/stm32f030_rs_guest.c",
         ],
-        outs = ["frustos_stm32f030.elf"],
+        outs = ["freertos_rs_stm32f030.elf"],
         cmd = """
             set -euo pipefail
             clang --target=arm-none-eabi -mcpu=cortex-m0plus -mthumb -mfloat-abi=soft \
@@ -422,7 +422,7 @@ def frustos_extra_elfs():
                 -fuse-ld=lld -Texamples/frustos/tests/stm32f030.ld \
                 -Wl,--gc-sections \
                 examples/frustos/tests/stm32f030_rs_guest.c \
-                $(location :frustos_thumbv6m) \
+                $(location :freertos_rs_thumbv6m) \
                 -o $@
         """,
     )
@@ -430,7 +430,7 @@ def frustos_extra_elfs():
     embedded_staticlib(
         name = "s32k344_can_ping_demo_pure_rs_thumbv7em",
         crate_name = "s32k344_can_ping_demo",
-        externs = {":frustos_thumbv7em_rlib": "frustos"},
+        externs = {":freertos_rs_thumbv7em_rlib": "freertos_rs"},
         out_name = "libs32k344_can_ping_demo_pure_rs_thumbv7em.a",
         root_src = "examples/s32k344_can_ping_demo.rs",
         srcs = ["examples/s32k344_can_ping_demo.rs"],
@@ -438,12 +438,12 @@ def frustos_extra_elfs():
     )
 
     native.genrule(
-        name = "frustos_s32k344_can_ping_rust_elf",
+        name = "freertos_rs_s32k344_can_ping_rust_elf",
         srcs = [
             ":s32k344_can_ping_demo_pure_rs_thumbv7em",
             "//tests/fixtures/guest_apps/freertos_s32k344:fixtures",
         ],
-        outs = ["frustos_s32k344_can_ping_rust.elf"],
+        outs = ["freertos_rs_s32k344_can_ping_rust.elf"],
         cmd = """
             set -euo pipefail
             clang --target=arm-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=softfp -mfpu=fpv4-sp-d16 \
@@ -456,16 +456,16 @@ def frustos_extra_elfs():
     )
 
     native.genrule(
-        name = "frustos_s32g274a_can_pong_elf",
+        name = "freertos_rs_s32g274a_can_pong_elf",
         srcs = [
-            ":frustos_thumbv7em",
+            ":freertos_rs_thumbv7em",
             "//tests/fixtures/guest_apps/freertos_s32g274a:linker.ld",
             "include/FreeRTOS.h",
             "include/queue.h",
             "include/task.h",
             "tests/s32g274a_can_pong_guest.c",
         ],
-        outs = ["frustos_s32g274a_can_pong.elf"],
+        outs = ["freertos_rs_s32g274a_can_pong.elf"],
         cmd = """
             set -euo pipefail
             clang --target=arm-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=softfp -mfpu=fpv4-sp-d16 \
@@ -474,18 +474,18 @@ def frustos_extra_elfs():
                 -fuse-ld=lld -T$(location //tests/fixtures/guest_apps/freertos_s32g274a:linker.ld) \
                 -Wl,--gc-sections \
                 $(location tests/s32g274a_can_pong_guest.c) \
-                $(location :frustos_thumbv7em) \
+                $(location :freertos_rs_thumbv7em) \
                 -o $@
         """,
     )
 
     native.genrule(
-        name = "frustos_efr32mg21_lcd_elf",
+        name = "freertos_rs_efr32mg21_lcd_elf",
         srcs = [
             ":efr32mg21_lcd_demo_pure_rs_thumbv8m",
             "tests/efr32mg21.ld",
         ],
-        outs = ["frustos_efr32mg21_lcd.elf"],
+        outs = ["freertos_rs_efr32mg21_lcd.elf"],
         cmd = """
             set -euo pipefail
             clang --target=arm-none-eabi -mcpu=cortex-m33 -mthumb -mfloat-abi=softfp -mfpu=fpv5-sp-d16 \
@@ -499,7 +499,7 @@ def frustos_extra_elfs():
     embedded_staticlib(
         name = "s32k344_eth_ping_demo_pure_rs_thumbv7em",
         crate_name = "s32k344_eth_ping_demo",
-        externs = {":frustos_thumbv7em_rlib": "frustos"},
+        externs = {":freertos_rs_thumbv7em_rlib": "freertos_rs"},
         out_name = "libs32k344_eth_ping_demo_pure_rs_thumbv7em.a",
         root_src = "examples/s32k344_eth_ping_demo.rs",
         srcs = ["examples/s32k344_eth_ping_demo.rs"],
@@ -507,12 +507,12 @@ def frustos_extra_elfs():
     )
 
     native.genrule(
-        name = "frustos_s32k344_eth_ping_rust_elf",
+        name = "freertos_rs_s32k344_eth_ping_rust_elf",
         srcs = [
             ":s32k344_eth_ping_demo_pure_rs_thumbv7em",
             "//tests/fixtures/guest_apps/freertos_s32k344:fixtures",
         ],
-        outs = ["frustos_s32k344_eth_ping_rust.elf"],
+        outs = ["freertos_rs_s32k344_eth_ping_rust.elf"],
         cmd = """
             set -euo pipefail
             clang --target=arm-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=softfp -mfpu=fpv4-sp-d16 \
@@ -525,16 +525,16 @@ def frustos_extra_elfs():
     )
 
     native.genrule(
-        name = "frustos_s32g274a_eth_pong_elf",
+        name = "freertos_rs_s32g274a_eth_pong_elf",
         srcs = [
-            ":frustos_thumbv7em",
+            ":freertos_rs_thumbv7em",
             "//tests/fixtures/guest_apps/freertos_s32g274a:linker.ld",
             "include/FreeRTOS.h",
             "include/queue.h",
             "include/task.h",
             "tests/s32g274a_eth_pong_guest.c",
         ],
-        outs = ["frustos_s32g274a_eth_pong.elf"],
+        outs = ["freertos_rs_s32g274a_eth_pong.elf"],
         cmd = """
             set -euo pipefail
             clang --target=arm-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=softfp -mfpu=fpv4-sp-d16 \
@@ -543,22 +543,22 @@ def frustos_extra_elfs():
                 -fuse-ld=lld -T$(location //tests/fixtures/guest_apps/freertos_s32g274a:linker.ld) \
                 -Wl,--gc-sections \
                 $(location tests/s32g274a_eth_pong_guest.c) \
-                $(location :frustos_thumbv7em) \
+                $(location :freertos_rs_thumbv7em) \
                 -o $@
         """,
     )
 
     native.genrule(
-        name = "frustos_s32k344_uart_ping_elf",
+        name = "freertos_rs_s32k344_uart_ping_elf",
         srcs = [
-            ":frustos_thumbv7em",
+            ":freertos_rs_thumbv7em",
             "//tests/fixtures/guest_apps/freertos_s32k344:fixtures",
             "include/FreeRTOS.h",
             "include/queue.h",
             "include/task.h",
             "tests/s32k344_uart_ping_guest.c",
         ],
-        outs = ["frustos_s32k344_uart_ping.elf"],
+        outs = ["freertos_rs_s32k344_uart_ping.elf"],
         cmd = """
             set -euo pipefail
             clang --target=arm-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=softfp -mfpu=fpv4-sp-d16 \
@@ -567,7 +567,7 @@ def frustos_extra_elfs():
                 -fuse-ld=lld -Ttests/fixtures/guest_apps/freertos_s32k344/harness/linker.ld \
                 -Wl,--gc-sections \
                 $(location tests/s32k344_uart_ping_guest.c) \
-                $(location :frustos_thumbv7em) \
+                $(location :freertos_rs_thumbv7em) \
                 -o $@
         """,
     )
@@ -575,7 +575,7 @@ def frustos_extra_elfs():
     embedded_staticlib(
         name = "s32g274a_uart_pong_demo_pure_rs_thumbv7em",
         crate_name = "s32g274a_uart_pong_demo",
-        externs = {":frustos_thumbv7em_rlib": "frustos"},
+        externs = {":freertos_rs_thumbv7em_rlib": "freertos_rs"},
         out_name = "libs32g274a_uart_pong_demo_pure_rs_thumbv7em.a",
         root_src = "examples/s32g274a_uart_pong_demo.rs",
         srcs = ["examples/s32g274a_uart_pong_demo.rs"],
@@ -583,12 +583,12 @@ def frustos_extra_elfs():
     )
 
     native.genrule(
-        name = "frustos_s32g274a_uart_pong_rust_elf",
+        name = "freertos_rs_s32g274a_uart_pong_rust_elf",
         srcs = [
             ":s32g274a_uart_pong_demo_pure_rs_thumbv7em",
             "//tests/fixtures/guest_apps/freertos_s32g274a:linker.ld",
         ],
-        outs = ["frustos_s32g274a_uart_pong_rust.elf"],
+        outs = ["freertos_rs_s32g274a_uart_pong_rust.elf"],
         cmd = """
             set -euo pipefail
             clang --target=arm-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=softfp -mfpu=fpv4-sp-d16 \
@@ -596,6 +596,496 @@ def frustos_extra_elfs():
                 -T$(location //tests/fixtures/guest_apps/freertos_s32g274a:linker.ld) \
                 -Wl,--gc-sections -Wl,--undefined=VECTORS -Wl,--entry=Reset_Handler \
                 $(location :s32g274a_uart_pong_demo_pure_rs_thumbv7em) \
+                -o $@
+        """,
+    )
+
+    native.genrule(
+        name = "freertos_rs_nrf54l15_elf",
+        srcs = [
+            ":freertos_rs_thumbv8m",
+            "//tests/fixtures/guest_apps/freertos_nrf54l15:fixtures",
+            "include/FreeRTOS.h",
+            "include/task.h",
+            "tests/nrf54l15_rs_guest.c",
+        ],
+        outs = ["freertos_rs_nrf54l15.elf"],
+        cmd = """
+            set -euo pipefail
+            clang --target=arm-none-eabi -mcpu=cortex-m33 -mthumb -mfloat-abi=softfp -mfpu=fpv5-sp-d16 \
+                -Os -g -ffreestanding -ffunction-sections -fdata-sections -nostdlib \
+                -Iexamples/frustos/include \
+                -Itests/fixtures/guest_apps/freertos_nrf54l15/harness \
+                -fuse-ld=lld -Ttests/fixtures/guest_apps/freertos_nrf54l15/linker.ld \
+                -Wl,--gc-sections \
+                examples/frustos/tests/nrf54l15_rs_guest.c \
+                $(location :freertos_rs_thumbv8m) \
+                -o $@
+        """,
+    )
+
+    native.genrule(
+        name = "freertos_rs_efr32mg21_elf",
+        srcs = [
+            ":freertos_rs_thumbv8m",
+            "include/FreeRTOS.h",
+            "include/task.h",
+            "tests/efr32mg21.ld",
+            "tests/efr32mg21_rs_guest.c",
+        ],
+        outs = ["freertos_rs_efr32mg21.elf"],
+        cmd = """
+            set -euo pipefail
+            clang --target=arm-none-eabi -mcpu=cortex-m33 -mthumb -mfloat-abi=softfp -mfpu=fpv5-sp-d16 \
+                -Os -g -ffreestanding -ffunction-sections -fdata-sections -nostdlib \
+                -Iexamples/frustos/include \
+                -fuse-ld=lld -T$(location tests/efr32mg21.ld) \
+                -Wl,--gc-sections \
+                $(location tests/efr32mg21_rs_guest.c) \
+                $(location :freertos_rs_thumbv8m) \
+                -o $@
+        """,
+    )
+
+    native.genrule(
+        name = "freertos_rs_gd32w515_lcd_elf",
+        srcs = [
+            ":freertos_rs_thumbv8m",
+            "include/FreeRTOS.h",
+            "include/queue.h",
+            "include/semphr.h",
+            "include/task.h",
+            "tests/gd32w515.ld",
+            "tests/gd32w515_rs_guest.c",
+        ],
+        outs = ["freertos_rs_gd32w515_lcd.elf"],
+        cmd = """
+            set -euo pipefail
+            clang --target=arm-none-eabi -mcpu=cortex-m33 -mthumb -mfloat-abi=softfp -mfpu=fpv5-sp-d16 \
+                -Os -g -ffreestanding -ffunction-sections -fdata-sections -nostdlib \
+                -Iexamples/frustos/include \
+                -fuse-ld=lld -T$(location tests/gd32w515.ld) \
+                -Wl,--gc-sections \
+                $(location tests/gd32w515_rs_guest.c) \
+                $(location :freertos_rs_thumbv8m) \
+                -o $@
+        """,
+    )
+
+    native.genrule(
+        name = "freertos_rs_s32k144_elf",
+        srcs = [
+            ":freertos_rs_thumbv7em",
+            "include/FreeRTOS.h",
+            "include/task.h",
+            "tests/s32k144.ld",
+            "tests/s32k144_rs_guest.c",
+        ],
+        outs = ["freertos_rs_s32k144.elf"],
+        cmd = """
+            set -euo pipefail
+            clang --target=arm-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=softfp -mfpu=fpv4-sp-d16 \
+                -Os -g -ffreestanding -ffunction-sections -fdata-sections -nostdlib \
+                -Iexamples/frustos/include \
+                -fuse-ld=lld -T$(location tests/s32k144.ld) \
+                -Wl,--gc-sections \
+                $(location tests/s32k144_rs_guest.c) \
+                $(location :freertos_rs_thumbv7em) \
+                -o $@
+        """,
+    )
+
+    native.genrule(
+        name = "freertos_rs_stm32g474_elf",
+        srcs = [
+            ":freertos_rs_thumbv7em",
+            "include/FreeRTOS.h",
+            "include/task.h",
+            "tests/stm32g474.ld",
+            "tests/stm32g474_rs_guest.c",
+        ],
+        outs = ["freertos_rs_stm32g474.elf"],
+        cmd = """
+            set -euo pipefail
+            clang --target=arm-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=softfp -mfpu=fpv4-sp-d16 \
+                -Os -g -ffreestanding -ffunction-sections -fdata-sections -nostdlib \
+                -Iexamples/frustos/include \
+                -fuse-ld=lld -T$(location tests/stm32g474.ld) \
+                -Wl,--gc-sections \
+                $(location tests/stm32g474_rs_guest.c) \
+                $(location :freertos_rs_thumbv7em) \
+                -o $@
+        """,
+    )
+
+    native.genrule(
+        name = "freertos_rs_ra6m5_elf",
+        srcs = [
+            ":freertos_rs_thumbv8m",
+            "include/FreeRTOS.h",
+            "include/task.h",
+            "tests/ra6m5.ld",
+            "tests/ra6m5_rs_guest.c",
+        ],
+        outs = ["freertos_rs_ra6m5.elf"],
+        cmd = """
+            set -euo pipefail
+            clang --target=arm-none-eabi -mcpu=cortex-m33 -mthumb -mfloat-abi=softfp -mfpu=fpv5-sp-d16 \
+                -Os -g -ffreestanding -ffunction-sections -fdata-sections -nostdlib \
+                -Iexamples/frustos/include \
+                -fuse-ld=lld -T$(location tests/ra6m5.ld) \
+                -Wl,--gc-sections \
+                $(location tests/ra6m5_rs_guest.c) \
+                $(location :freertos_rs_thumbv8m) \
+                -o $@
+        """,
+    )
+
+    native.genrule(
+        name = "freertos_rs_rt1062_elf",
+        srcs = [
+            ":freertos_rs_thumbv7em",
+            "include/FreeRTOS.h",
+            "include/task.h",
+            "tests/rt1062.ld",
+            "tests/rt1062_rs_guest.c",
+        ],
+        outs = ["freertos_rs_rt1062.elf"],
+        cmd = """
+            set -euo pipefail
+            clang --target=arm-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=softfp -mfpu=fpv4-sp-d16 \
+                -Os -g -ffreestanding -ffunction-sections -fdata-sections -nostdlib \
+                -Iexamples/frustos/include \
+                -fuse-ld=lld -T$(location tests/rt1062.ld) \
+                -Wl,--gc-sections \
+                $(location tests/rt1062_rs_guest.c) \
+                $(location :freertos_rs_thumbv7em) \
+                -o $@
+        """,
+    )
+
+    native.genrule(
+        name = "freertos_rs_qcc743_elf",
+        srcs = [
+            ":freertos_rs_riscv32",
+            "//tests/fixtures/guest_apps/esp32c6_freertos_demo:fixtures",
+            "include/FreeRTOS.h",
+            "include/task.h",
+            "tests/rv32_virt_8000.ld",
+            "tests/qcc743_rs_guest.c",
+        ],
+        outs = ["freertos_rs_qcc743.elf"],
+        cmd = """
+            set -euo pipefail
+            clang --target=riscv32-none-elf -march=rv32imac -mabi=ilp32 \
+                -Os -g -ffreestanding -ffunction-sections -fdata-sections -nostdlib \
+                -Iexamples/frustos/include \
+                -fuse-ld=lld -T$(location tests/rv32_virt_8000.ld) \
+                -Wl,--gc-sections \
+                $(location tests/qcc743_rs_guest.c) \
+                tests/fixtures/guest_apps/esp32c6_freertos_demo/harness/harness_stubs.c \
+                $(location :freertos_rs_riscv32) \
+                -o $@
+        """,
+    )
+
+    native.genrule(
+        name = "freertos_rs_esp32h2_elf",
+        srcs = [
+            ":freertos_rs_riscv32",
+            "//tests/fixtures/guest_apps/esp32c6_freertos_demo:fixtures",
+            "include/FreeRTOS.h",
+            "include/task.h",
+            "tests/rv32_virt_8000.ld",
+            "tests/esp32h2_rs_guest.c",
+        ],
+        outs = ["freertos_rs_esp32h2.elf"],
+        cmd = """
+            set -euo pipefail
+            clang --target=riscv32-none-elf -march=rv32imac -mabi=ilp32 \
+                -Os -g -ffreestanding -ffunction-sections -fdata-sections -nostdlib \
+                -Iexamples/frustos/include \
+                -fuse-ld=lld -T$(location tests/rv32_virt_8000.ld) \
+                -Wl,--gc-sections \
+                $(location tests/esp32h2_rs_guest.c) \
+                tests/fixtures/guest_apps/esp32c6_freertos_demo/harness/harness_stubs.c \
+                $(location :freertos_rs_riscv32) \
+                -o $@
+        """,
+    )
+
+    native.genrule(
+        name = "freertos_rs_qca4020_elf",
+        srcs = [
+            ":freertos_rs_thumbv7em",
+            "include/FreeRTOS.h",
+            "include/task.h",
+            "tests/qca4020.ld",
+            "tests/qca4020_rs_guest.c",
+        ],
+        outs = ["freertos_rs_qca4020.elf"],
+        cmd = """
+            set -euo pipefail
+            clang --target=arm-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=softfp -mfpu=fpv4-sp-d16 \
+                -Os -g -ffreestanding -ffunction-sections -fdata-sections -nostdlib \
+                -Iexamples/frustos/include \
+                -fuse-ld=lld -T$(location tests/qca4020.ld) \
+                -Wl,--gc-sections \
+                $(location tests/qca4020_rs_guest.c) \
+                $(location :freertos_rs_thumbv7em) \
+                -o $@
+        """,
+    )
+
+    native.genrule(
+        name = "freertos_rs_cc1354p10_elf",
+        srcs = [
+            ":freertos_rs_thumbv8m",
+            "include/FreeRTOS.h",
+            "include/task.h",
+            "tests/cc1354p10.ld",
+            "tests/cc1354p10_rs_guest.c",
+        ],
+        outs = ["freertos_rs_cc1354p10.elf"],
+        cmd = """
+            set -euo pipefail
+            clang --target=arm-none-eabi -mcpu=cortex-m33 -mthumb -mfloat-abi=softfp -mfpu=fpv5-sp-d16 \
+                -Os -g -ffreestanding -ffunction-sections -fdata-sections -nostdlib \
+                -Iexamples/frustos/include \
+                -fuse-ld=lld -T$(location tests/cc1354p10.ld) \
+                -Wl,--gc-sections \
+                $(location tests/cc1354p10_rs_guest.c) \
+                $(location :freertos_rs_thumbv8m) \
+                -o $@
+        """,
+    )
+
+    native.genrule(
+        name = "freertos_rs_stm32f427_elf",
+        srcs = [
+            ":freertos_rs_thumbv7em",
+            "include/FreeRTOS.h",
+            "include/task.h",
+            "tests/stm32_1024k.ld",
+            "tests/stm32f427_rs_guest.c",
+        ],
+        outs = ["freertos_rs_stm32f427.elf"],
+        cmd = """
+            set -euo pipefail
+            clang --target=arm-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=softfp -mfpu=fpv4-sp-d16 \
+                -Os -g -ffreestanding -ffunction-sections -fdata-sections -nostdlib \
+                -Iexamples/frustos/include \
+                -fuse-ld=lld -T$(location tests/stm32_1024k.ld) \
+                -Wl,--gc-sections \
+                $(location tests/stm32f427_rs_guest.c) \
+                $(location :freertos_rs_thumbv7em) \
+                -o $@
+        """,
+    )
+
+    native.genrule(
+        name = "freertos_rs_stm32f745_elf",
+        srcs = [
+            ":freertos_rs_thumbv7em",
+            "include/FreeRTOS.h",
+            "include/task.h",
+            "tests/stm32_1024k.ld",
+            "tests/stm32f745_rs_guest.c",
+        ],
+        outs = ["freertos_rs_stm32f745.elf"],
+        cmd = """
+            set -euo pipefail
+            clang --target=arm-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=softfp -mfpu=fpv4-sp-d16 \
+                -Os -g -ffreestanding -ffunction-sections -fdata-sections -nostdlib \
+                -Iexamples/frustos/include \
+                -fuse-ld=lld -T$(location tests/stm32_1024k.ld) \
+                -Wl,--gc-sections \
+                $(location tests/stm32f745_rs_guest.c) \
+                $(location :freertos_rs_thumbv7em) \
+                -o $@
+        """,
+    )
+
+    native.genrule(
+        name = "freertos_rs_stm32f765_elf",
+        srcs = [
+            ":freertos_rs_thumbv7em",
+            "include/FreeRTOS.h",
+            "include/task.h",
+            "tests/stm32_1024k.ld",
+            "tests/stm32f765_rs_guest.c",
+        ],
+        outs = ["freertos_rs_stm32f765.elf"],
+        cmd = """
+            set -euo pipefail
+            clang --target=arm-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=softfp -mfpu=fpv4-sp-d16 \
+                -Os -g -ffreestanding -ffunction-sections -fdata-sections -nostdlib \
+                -Iexamples/frustos/include \
+                -fuse-ld=lld -T$(location tests/stm32_1024k.ld) \
+                -Wl,--gc-sections \
+                $(location tests/stm32f765_rs_guest.c) \
+                $(location :freertos_rs_thumbv7em) \
+                -o $@
+        """,
+    )
+
+    native.genrule(
+        name = "freertos_rs_same70_elf",
+        srcs = [
+            ":freertos_rs_thumbv7em",
+            "include/FreeRTOS.h",
+            "include/task.h",
+            "tests/same70.ld",
+            "tests/same70_rs_guest.c",
+        ],
+        outs = ["freertos_rs_same70.elf"],
+        cmd = """
+            set -euo pipefail
+            clang --target=arm-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=softfp -mfpu=fpv4-sp-d16 \
+                -Os -g -ffreestanding -ffunction-sections -fdata-sections -nostdlib \
+                -Iexamples/frustos/include \
+                -fuse-ld=lld -T$(location tests/same70.ld) \
+                -Wl,--gc-sections \
+                $(location tests/same70_rs_guest.c) \
+                $(location :freertos_rs_thumbv7em) \
+                -o $@
+        """,
+    )
+
+    native.genrule(
+        name = "freertos_rs_stm32f439_elf",
+        srcs = [
+            ":freertos_rs_thumbv7em",
+            "include/FreeRTOS.h",
+            "include/task.h",
+            "tests/stm32_1024k.ld",
+            "tests/stm32f439_rs_guest.c",
+        ],
+        outs = ["freertos_rs_stm32f439.elf"],
+        cmd = """
+            set -euo pipefail
+            clang --target=arm-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=softfp -mfpu=fpv4-sp-d16 \
+                -Os -g -ffreestanding -ffunction-sections -fdata-sections -nostdlib \
+                -Iexamples/frustos/include \
+                -fuse-ld=lld -T$(location tests/stm32_1024k.ld) \
+                -Wl,--gc-sections \
+                $(location tests/stm32f439_rs_guest.c) \
+                $(location :freertos_rs_thumbv7em) \
+                -o $@
+        """,
+    )
+
+    native.genrule(
+        name = "freertos_rs_stm32h743_elf",
+        srcs = [
+            ":freertos_rs_thumbv7em",
+            "include/FreeRTOS.h",
+            "include/task.h",
+            "tests/stm32_1024k.ld",
+            "tests/stm32h743_rs_guest.c",
+        ],
+        outs = ["freertos_rs_stm32h743.elf"],
+        cmd = """
+            set -euo pipefail
+            clang --target=arm-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=softfp -mfpu=fpv4-sp-d16 \
+                -Os -g -ffreestanding -ffunction-sections -fdata-sections -nostdlib \
+                -Iexamples/frustos/include \
+                -fuse-ld=lld -T$(location tests/stm32_1024k.ld) \
+                -Wl,--gc-sections \
+                $(location tests/stm32h743_rs_guest.c) \
+                $(location :freertos_rs_thumbv7em) \
+                -o $@
+        """,
+    )
+
+    native.genrule(
+        name = "freertos_rs_stm32h753_elf",
+        srcs = [
+            ":freertos_rs_thumbv7em",
+            "include/FreeRTOS.h",
+            "include/task.h",
+            "tests/stm32_1024k.ld",
+            "tests/stm32h753_rs_guest.c",
+        ],
+        outs = ["freertos_rs_stm32h753.elf"],
+        cmd = """
+            set -euo pipefail
+            clang --target=arm-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=softfp -mfpu=fpv4-sp-d16 \
+                -Os -g -ffreestanding -ffunction-sections -fdata-sections -nostdlib \
+                -Iexamples/frustos/include \
+                -fuse-ld=lld -T$(location tests/stm32_1024k.ld) \
+                -Wl,--gc-sections \
+                $(location tests/stm32h753_rs_guest.c) \
+                $(location :freertos_rs_thumbv7em) \
+                -o $@
+        """,
+    )
+
+    native.genrule(
+        name = "freertos_rs_stm32h757_elf",
+        srcs = [
+            ":freertos_rs_thumbv7em",
+            "include/FreeRTOS.h",
+            "include/task.h",
+            "tests/stm32_1024k.ld",
+            "tests/stm32h757_rs_guest.c",
+        ],
+        outs = ["freertos_rs_stm32h757.elf"],
+        cmd = """
+            set -euo pipefail
+            clang --target=arm-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=softfp -mfpu=fpv4-sp-d16 \
+                -Os -g -ffreestanding -ffunction-sections -fdata-sections -nostdlib \
+                -Iexamples/frustos/include \
+                -fuse-ld=lld -T$(location tests/stm32_1024k.ld) \
+                -Wl,--gc-sections \
+                $(location tests/stm32h757_rs_guest.c) \
+                $(location :freertos_rs_thumbv7em) \
+                -o $@
+        """,
+    )
+
+    native.genrule(
+        name = "freertos_rs_stm32wb55_elf",
+        srcs = [
+            ":freertos_rs_thumbv7em",
+            "include/FreeRTOS.h",
+            "include/task.h",
+            "tests/stm32_1024k.ld",
+            "tests/stm32wb55_rs_guest.c",
+        ],
+        outs = ["freertos_rs_stm32wb55.elf"],
+        cmd = """
+            set -euo pipefail
+            clang --target=arm-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=softfp -mfpu=fpv4-sp-d16 \
+                -Os -g -ffreestanding -ffunction-sections -fdata-sections -nostdlib \
+                -Iexamples/frustos/include \
+                -fuse-ld=lld -T$(location tests/stm32_1024k.ld) \
+                -Wl,--gc-sections \
+                $(location tests/stm32wb55_rs_guest.c) \
+                $(location :freertos_rs_thumbv7em) \
+                -o $@
+        """,
+    )
+
+    native.genrule(
+        name = "freertos_rs_cc3235sf_elf",
+        srcs = [
+            ":freertos_rs_thumbv7em",
+            "include/FreeRTOS.h",
+            "include/task.h",
+            "tests/cc3235sf.ld",
+            "tests/cc3235sf_rs_guest.c",
+        ],
+        outs = ["freertos_rs_cc3235sf.elf"],
+        cmd = """
+            set -euo pipefail
+            clang --target=arm-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=softfp -mfpu=fpv4-sp-d16 \
+                -Os -g -ffreestanding -ffunction-sections -fdata-sections -nostdlib \
+                -Iexamples/frustos/include \
+                -fuse-ld=lld -T$(location tests/cc3235sf.ld) \
+                -Wl,--gc-sections \
+                $(location tests/cc3235sf_rs_guest.c) \
+                $(location :freertos_rs_thumbv7em) \
                 -o $@
         """,
     )

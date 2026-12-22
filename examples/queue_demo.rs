@@ -1,4 +1,4 @@
-//! Pure-Rust `#![no_std]` FreeRTOS queue demo exercising `frustos` queue APIs.
+//! Pure-Rust `#![no_std]` FreeRTOS queue demo exercising `freertos_rs` queue APIs.
 
 #![no_std]
 

@@ -12,23 +12,23 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 pub static CURRENT_TCB_SP_PTR: AtomicPtr<usize> = AtomicPtr::new(null_mut());
 
 static CRITICAL_NESTING: AtomicU32 = AtomicU32::new(0);
+#[unsafe(no_mangle)]
+static ISR_ACTIVE: AtomicU32 = AtomicU32::new(0);
 
-/// `mstatus` initial value: `MPP = 3` (Machine mode), `MPIE = 1`.
-const INITIAL_MSTATUS: u32 = 0x1880;
+/// Returns `true` when executing inside a RISC-V interrupt trap handler.
+#[must_use]
+pub fn is_inside_interrupt() -> bool {
+    ISR_ACTIVE.load(Ordering::Acquire) != 0
+}
 
 /// Initializes a 32-word RISC-V task stack frame (16-byte aligned).
 #[must_use]
 pub fn init_task_stack(stack_top_addr: usize, entry: usize, arg: usize) -> usize {
-    let mut sp = stack_top_addr & !0xF;
-    sp = sp.saturating_sub(32 * 4);
+    let mut sp = super::frames::align_stack_top_16(stack_top_addr);
+    let words = super::frames::build_riscv32_frame(entry, arg);
+    sp = sp.saturating_sub(words.len() * 4);
     let dst = sp as *mut u32;
-    for i in 0..32 {
-        let val = match i {
-            6 => arg as u32,
-            28 => entry as u32,
-            29 => INITIAL_MSTATUS,
-            _ => 0,
-        };
+    for (i, &val) in words.iter().enumerate() {
         // SAFETY: `sp` lies within the caller-allocated task stack buffer.
         unsafe { dst.add(i).write_volatile(val) };
     }
@@ -188,12 +188,22 @@ pub unsafe extern "C" fn freertos_risc_v_trap_handler() {
         "bgez t0, 2f",
         "li t1, 0x80000007",
         "bne t0, t1, 4f",
+        "la t0, ISR_ACTIVE",
+        "li t1, 1",
+        "sw t1, 0(t0)",
         "call xTaskIncrementTick",
         "call vPortTimerRearm",
+        "la t0, ISR_ACTIVE",
+        "sw zero, 0(t0)",
         "j 3f",
         "4:",
         "mv a0, t0",
+        "la t0, ISR_ACTIVE",
+        "li t1, 1",
+        "sw t1, 0(t0)",
         "call vPortExternalIrqDispatch",
+        "la t0, ISR_ACTIVE",
+        "sw zero, 0(t0)",
         "j 3f",
         "2:",
         "lw t0, 112(sp)",

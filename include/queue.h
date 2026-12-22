@@ -42,6 +42,17 @@ BaseType_t xQueueReceive(QueueHandle_t xQueue, void *pvBuffer,
 BaseType_t xQueueReceiveFromISR(QueueHandle_t xQueue, void *pvBuffer,
                                 BaseType_t *pxHigherPriorityTaskWoken);
 
+BaseType_t xQueuePeek(QueueHandle_t xQueue, void *pvBuffer,
+                      TickType_t xTicksToWait);
+BaseType_t xQueuePeekFromISR(QueueHandle_t xQueue, void *pvBuffer);
+BaseType_t xQueueGenericReset(QueueHandle_t xQueue, BaseType_t xNewQueue);
+void vQueueDelete(QueueHandle_t xQueue);
+UBaseType_t uxQueueMessagesWaiting(QueueHandle_t xQueue);
+UBaseType_t uxQueueMessagesWaitingFromISR(QueueHandle_t xQueue);
+UBaseType_t uxQueueSpacesAvailable(QueueHandle_t xQueue);
+BaseType_t xQueueIsQueueEmptyFromISR(QueueHandle_t xQueue);
+BaseType_t xQueueIsQueueFullFromISR(QueueHandle_t xQueue);
+
 #define xQueueCreate(uxQueueLength, uxItemSize) \
   xQueueGenericCreate((uxQueueLength), (uxItemSize), queueQUEUE_TYPE_BASE)
 
@@ -54,9 +65,34 @@ BaseType_t xQueueReceiveFromISR(QueueHandle_t xQueue, void *pvBuffer,
   xQueueGenericSend((xQueue), (pvItemToQueue), (xTicksToWait), \
                     queueSEND_TO_BACK)
 
+#define xQueueSendToBack(xQueue, pvItemToQueue, xTicksToWait) \
+  xQueueGenericSend((xQueue), (pvItemToQueue), (xTicksToWait), \
+                    queueSEND_TO_BACK)
+
+#define xQueueSendToFront(xQueue, pvItemToQueue, xTicksToWait) \
+  xQueueGenericSend((xQueue), (pvItemToQueue), (xTicksToWait), \
+                    queueSEND_TO_FRONT)
+
+#define xQueueOverwrite(xQueue, pvItemToQueue) \
+  xQueueGenericSend((xQueue), (pvItemToQueue), (TickType_t)0, queueOVERWRITE)
+
 #define xQueueSendFromISR(xQueue, pvItemToQueue, pxHigherPriorityTaskWoken) \
   xQueueGenericSendFromISR((xQueue), (pvItemToQueue), \
                            (pxHigherPriorityTaskWoken), queueSEND_TO_BACK)
+
+#define xQueueSendToBackFromISR(xQueue, pvItemToQueue, pxHigherPriorityTaskWoken) \
+  xQueueGenericSendFromISR((xQueue), (pvItemToQueue), \
+                           (pxHigherPriorityTaskWoken), queueSEND_TO_BACK)
+
+#define xQueueSendToFrontFromISR(xQueue, pvItemToQueue, pxHigherPriorityTaskWoken) \
+  xQueueGenericSendFromISR((xQueue), (pvItemToQueue), \
+                           (pxHigherPriorityTaskWoken), queueSEND_TO_FRONT)
+
+#define xQueueOverwriteFromISR(xQueue, pvItemToQueue, pxHigherPriorityTaskWoken) \
+  xQueueGenericSendFromISR((xQueue), (pvItemToQueue), \
+                           (pxHigherPriorityTaskWoken), queueOVERWRITE)
+
+#define xQueueReset(xQueue) xQueueGenericReset((xQueue), pdFALSE)
 
 #ifdef __cplusplus
 }

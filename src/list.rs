@@ -1,4 +1,4 @@
-//! Array-indexed intrusive doubly-linked lists for `frustos`.
+//! Array-indexed intrusive doubly-linked lists for `freertos-rs`.
 //!
 //! Replaces `FreeRTOS` raw-pointer `List_t` / `ListItem_t` / `pvOwner` structures
 //! with `#![forbid(unsafe_code)]` arena indices, eliminating aliasing UB.
@@ -219,5 +219,48 @@ impl IndexList {
         let front = self.pop_front(nodes)?;
         self.push_back(nodes, front, list_id);
         self.head
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_list_insert_remove_and_rotate_edge_cases() {
+        let mut nodes = [ListNode::new(); 4];
+        let mut list = IndexList::default();
+        assert!(list.is_empty());
+        assert_eq!(list.len(), 0);
+        assert_eq!(list.rotate_front_to_back(&mut nodes, ListId::Delayed), None);
+        assert_eq!(list.pop_front(&mut nodes), None);
+
+        // insert_sorted: back, front, middle, and duplicate key (FIFO tie-break).
+        list.insert_sorted(&mut nodes, 0, ListId::Delayed, 20);
+        list.insert_sorted(&mut nodes, 1, ListId::Delayed, 10);
+        list.insert_sorted(&mut nodes, 2, ListId::Delayed, 15);
+        list.insert_sorted(&mut nodes, 3, ListId::Delayed, 15);
+        assert_eq!(list.len(), 4);
+        assert_eq!(list.peek_front(), Some(1));
+
+        // Remove middle (2), tail (0), head (1), and non-member (2 again).
+        list.remove(&mut nodes, 2, ListId::Delayed);
+        list.remove(&mut nodes, 2, ListId::Delayed);
+        list.remove(&mut nodes, 0, ListId::Delayed);
+        assert_eq!(list.len(), 2);
+        assert_eq!(
+            list.rotate_front_to_back(&mut nodes, ListId::Delayed),
+            Some(3)
+        );
+        assert_eq!(list.pop_front(&mut nodes), Some(3));
+        // Out-of-bounds, duplicate push, and mismatched ListId negative paths.
+        list.push_back(&mut nodes, 99, ListId::Delayed);
+        list.push_back(&mut nodes, 0, ListId::Delayed);
+        list.push_back(&mut nodes, 0, ListId::Delayed);
+        list.remove(&mut nodes, 0, ListId::Suspended);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list.pop_front(&mut nodes), Some(1));
+        assert_eq!(list.pop_front(&mut nodes), Some(0));
+        assert!(list.is_empty());
     }
 }

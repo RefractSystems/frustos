@@ -13,7 +13,8 @@ use crate::event_groups::{
 };
 use crate::list::{IndexList, ListId, ListNode, MAX_PRIORITIES, MAX_TASKS};
 use crate::queue::{QueueKind, QueueOutcome, QueueSlot, MAX_QUEUES, MAX_QUEUE_BYTES};
-use crate::timers::{TimerSlot, MAX_TIMERS};
+use crate::stream_buffer::{StreamBufferSlot, StreamOutcome, MAX_STREAM_BUFFERS, MAX_STREAM_BYTES};
+use crate::timers::{PendedFunctionCall, TimerSlot, MAX_PENDED_CALLS, MAX_TIMERS};
 use crate::types::{EventBits, TickType};
 
 /// Maximum 24-bit generation value before wrapping back to `1`.
@@ -193,6 +194,7 @@ pub struct KernelState {
     queues: [QueueSlot; MAX_QUEUES],
     timers: [TimerSlot; MAX_TIMERS],
     event_groups: [EventGroupEntry; MAX_EVENT_GROUPS],
+    stream_buffers: [StreamBufferSlot; MAX_STREAM_BUFFERS],
     timer_service_task: Option<usize>,
     ready_lists: [IndexList; MAX_PRIORITIES],
     top_ready_priority_mask: u32,
@@ -202,6 +204,12 @@ pub struct KernelState {
     current_task: Option<usize>,
     tick_count: TickType,
     scheduler_running: bool,
+    scheduler_suspend_depth: u32,
+    pending_ticks: u32,
+    pended_calls: [Option<PendedFunctionCall>; MAX_PENDED_CALLS],
+    pended_head: usize,
+    pended_tail: usize,
+    pended_len: usize,
     critical_nesting: u32,
 }
 
@@ -221,6 +229,7 @@ impl KernelState {
             queues: [QueueSlot::empty(); MAX_QUEUES],
             timers: [TimerSlot::empty(); MAX_TIMERS],
             event_groups: [EventGroupEntry::empty(); MAX_EVENT_GROUPS],
+            stream_buffers: [StreamBufferSlot::empty(); MAX_STREAM_BUFFERS],
             timer_service_task: None,
             ready_lists: [IndexList::new(); MAX_PRIORITIES],
             top_ready_priority_mask: 0,
@@ -230,6 +239,12 @@ impl KernelState {
             current_task: None,
             tick_count: 0,
             scheduler_running: false,
+            scheduler_suspend_depth: 0,
+            pending_ticks: 0,
+            pended_calls: [None; MAX_PENDED_CALLS],
+            pended_head: 0,
+            pended_tail: 0,
+            pended_len: 0,
             critical_nesting: 0,
         }
     }
@@ -319,6 +334,7 @@ impl KernelState {
         };
 
         self.unlink_current_list(slot);
+        self.clear_stream_waiter(slot);
         if let Some(tcb) = self.tasks.get_mut(slot) {
             let next_gen = if tcb.generation >= MAX_GENERATION {
                 1
@@ -366,6 +382,9 @@ impl KernelState {
     /// Selects the next task to run: highest non-empty priority, rotating FIFO round-robin
     /// if the current task is still ready at that same priority.
     pub fn select_next_task(&mut self) -> Option<GenHandle> {
+        if self.scheduler_suspend_depth > 0 {
+            return self.current_handle();
+        }
         let highest_prio = self.highest_ready_priority()?;
         let prio_idx = usize::from(highest_prio);
 
@@ -440,6 +459,14 @@ impl KernelState {
     /// Advances the tick counter by 1, swapping delayed/overflow-delayed lists on wrap-around
     /// and waking all tasks whose wake tick has arrived. Returns `true` if preemption is needed.
     pub fn advance_tick(&mut self) -> bool {
+        if self.scheduler_suspend_depth > 0 {
+            self.pending_ticks = self.pending_ticks.saturating_add(1);
+            return false;
+        }
+        self.advance_tick_unconditionally()
+    }
+
+    fn advance_tick_unconditionally(&mut self) -> bool {
         self.tick_count = self.tick_count.wrapping_add(1);
         if self.tick_count == 0 {
             core::mem::swap(&mut self.delayed_list, &mut self.overflow_delayed_list);
@@ -464,6 +491,7 @@ impl KernelState {
                 break;
             }
             self.delayed_list.pop_front(&mut self.nodes);
+            self.clear_stream_waiter(front);
             let prio = self.tasks.get(front).map_or(0, |t| {
                 // Handled below via mutable borrow.
                 t.priority
@@ -588,6 +616,7 @@ impl KernelState {
             return Err(KernelError::AlreadySuspended);
         }
         self.unlink_current_list(slot);
+        self.clear_stream_waiter(slot);
         if let Some(tcb) = self.tasks.get_mut(slot) {
             tcb.state = TaskState::Suspended;
         }
@@ -784,7 +813,7 @@ impl KernelState {
             .ok_or(KernelError::ArenaFull)?;
 
         let generation = self.queues.get(slot).map_or(1, |q| q.generation);
-        let initial_len = usize::from(kind == QueueKind::Mutex);
+        let initial_len = usize::from(matches!(kind, QueueKind::Mutex | QueueKind::RecursiveMutex));
         if let Some(q) = self.queues.get_mut(slot) {
             *q = QueueSlot {
                 occupied: true,
@@ -799,6 +828,7 @@ impl KernelState {
                 wait_send: IndexList::new(),
                 wait_recv: IndexList::new(),
                 mutex_holder: None,
+                recursive_count: 0,
             };
         }
         GenHandle::pack(slot, generation).ok_or(KernelError::InvalidHandle)
@@ -1022,6 +1052,9 @@ impl KernelState {
             if let Some(q) = self.queues.get_mut(q_slot) {
                 q.mutex_holder = Some(w_slot);
                 q.len = 0;
+                if q.kind == QueueKind::RecursiveMutex {
+                    q.recursive_count = 1;
+                }
             }
             if let Some(w_tcb) = self.tasks.get_mut(w_slot) {
                 w_tcb.mutexes_held = w_tcb.mutexes_held.saturating_add(1);
@@ -1045,6 +1078,592 @@ impl KernelState {
         let slot = self.resolve_task(handle)?;
         self.timer_service_task = Some(slot);
         Ok(())
+    }
+
+    /// Suspends the scheduler (nested depth tracked; ticks are queued into `pending_ticks`).
+    pub fn suspend_all(&mut self) {
+        self.scheduler_suspend_depth = self.scheduler_suspend_depth.saturating_add(1);
+    }
+
+    /// Resumes the scheduler; replays any pended ticks when depth reaches `0`.
+    /// Returns `true` if a context switch is needed.
+    pub fn resume_all(&mut self) -> bool {
+        if self.scheduler_suspend_depth == 0 {
+            return false;
+        }
+        self.scheduler_suspend_depth = self.scheduler_suspend_depth.saturating_sub(1);
+        if self.scheduler_suspend_depth > 0 {
+            return false;
+        }
+        let mut need_yield = false;
+        let pending = self.pending_ticks;
+        self.pending_ticks = 0;
+        for _ in 0..pending {
+            if self.advance_tick_unconditionally() {
+                need_yield = true;
+            }
+        }
+        if self.has_higher_ready_than_current() {
+            need_yield = true;
+        }
+        need_yield
+    }
+
+    /// Returns `FreeRTOS` scheduler state: `0` = suspended, `1` = not started, `2` = running.
+    #[must_use]
+    pub const fn scheduler_state(&self) -> crate::types::BaseType {
+        if !self.scheduler_running {
+            1
+        } else if self.scheduler_suspend_depth > 0 {
+            0
+        } else {
+            2
+        }
+    }
+
+    /// Returns the effective priority of `handle` (or current task when `None`).
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidHandle`], [`KernelError::StaleHandle`], or [`KernelError::SchedulerNotStarted`].
+    pub fn task_priority(&self, handle: Option<GenHandle>) -> Result<u8, KernelError> {
+        let slot = match handle {
+            Some(h) => self.resolve_task(h)?,
+            None => self.current_task.ok_or(KernelError::SchedulerNotStarted)?,
+        };
+        Ok(self
+            .tasks
+            .get(slot)
+            .ok_or(KernelError::InvalidHandle)?
+            .priority)
+    }
+
+    /// Sets `base_priority` (and effective `priority` unless boosted by a mutex) for `handle`
+    /// (or current task when `None`). Returns `true` if a yield is needed.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] on invalid priority or invalid/stale handle.
+    pub fn set_task_priority(
+        &mut self,
+        handle: Option<GenHandle>,
+        new_prio: u8,
+    ) -> Result<bool, KernelError> {
+        if usize::from(new_prio) >= MAX_PRIORITIES {
+            return Err(KernelError::InvalidPriority);
+        }
+        let slot = match handle {
+            Some(h) => self.resolve_task(h)?,
+            None => self.current_task.ok_or(KernelError::SchedulerNotStarted)?,
+        };
+        let (old_prio, mutexes_held) = {
+            let tcb = self.tasks.get(slot).ok_or(KernelError::InvalidHandle)?;
+            (tcb.priority, tcb.mutexes_held)
+        };
+        if let Some(tcb) = self.tasks.get_mut(slot) {
+            tcb.base_priority = new_prio;
+        }
+        let effective = if mutexes_held > 0 {
+            old_prio.max(new_prio)
+        } else {
+            new_prio
+        };
+        if effective != old_prio {
+            self.set_effective_priority(slot, effective);
+        }
+        Ok(self.has_higher_ready_than_current() || self.current_task == Some(slot))
+    }
+
+    /// Returns `FreeRTOS` `eTaskState`: `0`=Running, `1`=Ready, `2`=Blocked, `3`=Suspended, `4`=Deleted.
+    #[must_use]
+    pub fn task_state_code(&self, handle: GenHandle) -> crate::types::BaseType {
+        let Ok(slot) = self.resolve_task(handle) else {
+            return 4;
+        };
+        if self.current_task == Some(slot) {
+            return 0;
+        }
+        match self.tasks.get(slot).map(|t| t.state) {
+            Some(TaskState::Ready) => 1,
+            Some(TaskState::Delayed | TaskState::OverflowDelayed | TaskState::Blocked) => 2,
+            Some(TaskState::Suspended) => 3,
+            Some(TaskState::Free) | None => 4,
+        }
+    }
+
+    /// Returns a pointer to the task's NUL-terminated name buffer (valid while `KernelState` lives).
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidHandle`] or [`KernelError::StaleHandle`].
+    pub fn task_name_ptr(&self, handle: Option<GenHandle>) -> Result<*const u8, KernelError> {
+        let slot = match handle {
+            Some(h) => self.resolve_task(h)?,
+            None => self.current_task.ok_or(KernelError::SchedulerNotStarted)?,
+        };
+        let tcb = self.tasks.get(slot).ok_or(KernelError::InvalidHandle)?;
+        Ok(tcb.name.as_ptr())
+    }
+
+    /// Returns the number of currently occupied tasks in the arena.
+    #[must_use]
+    pub fn num_tasks(&self) -> usize {
+        self.tasks.iter().filter(|t| t.occupied).count()
+    }
+
+    /// Unblocks a delayed or blocked task immediately, returning `true` if it preempts current.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] if handle is invalid/stale or task is not blocked/delayed.
+    pub fn abort_delay(&mut self, handle: GenHandle) -> Result<bool, KernelError> {
+        let slot = self.resolve_task(handle)?;
+        let state = self
+            .tasks
+            .get(slot)
+            .ok_or(KernelError::InvalidHandle)?
+            .state;
+        if !matches!(
+            state,
+            TaskState::Delayed | TaskState::OverflowDelayed | TaskState::Blocked
+        ) {
+            return Err(KernelError::NotSuspended);
+        }
+        self.unlink_current_list(slot);
+        let prio = self.tasks.get(slot).map_or(0, |t| t.priority);
+        if let Some(tcb) = self.tasks.get_mut(slot) {
+            tcb.state = TaskState::Ready;
+        }
+        self.link_ready(slot, prio);
+        Ok(self.has_higher_ready_than_current())
+    }
+
+    /// Creates a counting semaphore with `max_count` and `initial_count`.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidQueueConfig`] or [`KernelError::ArenaFull`].
+    pub fn create_counting_semaphore(
+        &mut self,
+        max_count: usize,
+        initial_count: usize,
+    ) -> Result<GenHandle, KernelError> {
+        if max_count == 0 || initial_count > max_count {
+            return Err(KernelError::InvalidQueueConfig);
+        }
+        let handle = self.create_queue_with_kind(max_count, 0, QueueKind::CountingSemaphore)?;
+        let slot = self.resolve_queue(handle)?;
+        if let Some(q) = self.queues.get_mut(slot) {
+            q.len = initial_count;
+        }
+        Ok(handle)
+    }
+
+    /// Peeks at the front item of a queue without removing it.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::QueueEmpty`] if empty or [`KernelError::InvalidHandle`].
+    pub fn queue_peek(&self, handle: GenHandle, out_buf: &mut [u8]) -> Result<(), KernelError> {
+        let q_slot = self.resolve_queue(handle)?;
+        let q = self.queues.get(q_slot).ok_or(KernelError::InvalidHandle)?;
+        if q.len == 0 {
+            return Err(KernelError::QueueEmpty);
+        }
+        if q.item_size > 0 {
+            if out_buf.len() < q.item_size {
+                return Err(KernelError::InvalidQueueConfig);
+            }
+            let offset = q.head.saturating_mul(q.item_size);
+            let end = offset.saturating_add(q.item_size);
+            let src = q
+                .buffer
+                .get(offset..end)
+                .ok_or(KernelError::InvalidQueueConfig)?;
+            if let Some(dst) = out_buf.get_mut(..q.item_size) {
+                dst.copy_from_slice(src);
+            }
+        }
+        Ok(())
+    }
+
+    /// Resets a queue to empty (or available for mutexes), waking any send waiters.
+    /// Returns `true` if a higher-priority waiter was woken.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidHandle`] or [`KernelError::StaleHandle`].
+    pub fn queue_reset(
+        &mut self,
+        handle: GenHandle,
+        _new_queue: bool,
+    ) -> Result<bool, KernelError> {
+        let q_slot = self.resolve_queue(handle)?;
+        let kind = self
+            .queues
+            .get(q_slot)
+            .ok_or(KernelError::InvalidHandle)?
+            .kind;
+        if let Some(q) = self.queues.get_mut(q_slot) {
+            q.head = 0;
+            q.tail = 0;
+            q.len = usize::from(matches!(kind, QueueKind::Mutex | QueueKind::RecursiveMutex));
+            q.mutex_holder = None;
+            q.recursive_count = 0;
+        }
+        while let Some(w_slot) = self
+            .queues
+            .get_mut(q_slot)
+            .and_then(|q| q.wait_send.pop_front(&mut self.nodes))
+        {
+            let prio = self.tasks.get(w_slot).map_or(0, |t| t.priority);
+            if let Some(tcb) = self.tasks.get_mut(w_slot) {
+                tcb.state = TaskState::Ready;
+            }
+            self.link_ready(w_slot, prio);
+        }
+        Ok(self.has_higher_ready_than_current())
+    }
+
+    /// Deletes a queue/semaphore/mutex, freeing its arena slot and bumping generation.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidHandle`] or [`KernelError::StaleHandle`].
+    pub fn delete_queue(&mut self, handle: GenHandle) -> Result<(), KernelError> {
+        let q_slot = self.resolve_queue(handle)?;
+        while let Some(w_slot) = self
+            .queues
+            .get_mut(q_slot)
+            .and_then(|q| q.wait_send.pop_front(&mut self.nodes))
+        {
+            let prio = self.tasks.get(w_slot).map_or(0, |t| t.priority);
+            if let Some(tcb) = self.tasks.get_mut(w_slot) {
+                tcb.state = TaskState::Ready;
+            }
+            self.link_ready(w_slot, prio);
+        }
+        while let Some(w_slot) = self
+            .queues
+            .get_mut(q_slot)
+            .and_then(|q| q.wait_recv.pop_front(&mut self.nodes))
+        {
+            let prio = self.tasks.get(w_slot).map_or(0, |t| t.priority);
+            if let Some(tcb) = self.tasks.get_mut(w_slot) {
+                tcb.state = TaskState::Ready;
+            }
+            self.link_ready(w_slot, prio);
+        }
+        if let Some(q) = self.queues.get_mut(q_slot) {
+            q.occupied = false;
+            q.generation = q.generation.wrapping_add(1).max(1);
+            q.len = 0;
+            q.mutex_holder = None;
+            q.recursive_count = 0;
+        }
+        Ok(())
+    }
+
+    /// Returns the number of items currently stored in the queue.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidHandle`] or [`KernelError::StaleHandle`].
+    pub fn queue_messages_waiting(&self, handle: GenHandle) -> Result<usize, KernelError> {
+        let q_slot = self.resolve_queue(handle)?;
+        Ok(self
+            .queues
+            .get(q_slot)
+            .ok_or(KernelError::InvalidHandle)?
+            .len)
+    }
+
+    /// Returns the number of free spaces remaining in the queue.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidHandle`] or [`KernelError::StaleHandle`].
+    pub fn queue_spaces_available(&self, handle: GenHandle) -> Result<usize, KernelError> {
+        let q_slot = self.resolve_queue(handle)?;
+        let q = self.queues.get(q_slot).ok_or(KernelError::InvalidHandle)?;
+        Ok(q.capacity.saturating_sub(q.len))
+    }
+
+    /// Returns the current holder task handle of a mutex, or `None` if unheld.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidHandle`] or [`KernelError::StaleHandle`].
+    pub fn mutex_holder(&self, handle: GenHandle) -> Result<Option<GenHandle>, KernelError> {
+        let q_slot = self.resolve_queue(handle)?;
+        let holder = self
+            .queues
+            .get(q_slot)
+            .ok_or(KernelError::InvalidHandle)?
+            .mutex_holder;
+        Ok(holder.and_then(|slot| {
+            self.tasks
+                .get(slot)
+                .filter(|t| t.occupied)
+                .and_then(|t| GenHandle::pack(slot, t.generation))
+        }))
+    }
+
+    /// Acquires a recursive mutex, incrementing `recursive_count` if already held by current.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] on invalid/stale handle, non-recursive-mutex, or timeout.
+    pub fn take_recursive_mutex(
+        &mut self,
+        handle: GenHandle,
+        timeout: TickType,
+    ) -> Result<QueueOutcome, KernelError> {
+        let q_slot = self.resolve_queue(handle)?;
+        let cur = self.current_task.ok_or(KernelError::SchedulerNotStarted)?;
+        let (kind, holder) = {
+            let q = self.queues.get(q_slot).ok_or(KernelError::InvalidHandle)?;
+            (q.kind, q.mutex_holder)
+        };
+        if kind != QueueKind::RecursiveMutex {
+            return Err(KernelError::InvalidQueueConfig);
+        }
+        if holder == Some(cur) {
+            if let Some(q) = self.queues.get_mut(q_slot) {
+                q.recursive_count = q.recursive_count.saturating_add(1);
+            }
+            return Ok(QueueOutcome::Completed);
+        }
+        if let Some(holder_slot) = holder {
+            if timeout == 0 {
+                return Err(KernelError::QueueEmpty);
+            }
+            let cur_prio = self.tasks.get(cur).map_or(0, |t| t.priority);
+            let holder_prio = self.tasks.get(holder_slot).map_or(0, |t| t.priority);
+            if holder_prio < cur_prio {
+                self.set_effective_priority(holder_slot, cur_prio);
+            }
+            self.block_current_on_queue_recv(cur, q_slot)?;
+            return Ok(QueueOutcome::Blocked);
+        }
+        if let Some(q) = self.queues.get_mut(q_slot) {
+            q.mutex_holder = Some(cur);
+            q.recursive_count = 1;
+            q.len = 0;
+        }
+        if let Some(tcb) = self.tasks.get_mut(cur) {
+            tcb.mutexes_held = tcb.mutexes_held.saturating_add(1);
+        }
+        Ok(QueueOutcome::Completed)
+    }
+
+    /// Releases one level of a recursive mutex held by the current task.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] if not held by current task or invalid handle.
+    pub fn give_recursive_mutex(&mut self, handle: GenHandle) -> Result<bool, KernelError> {
+        let q_slot = self.resolve_queue(handle)?;
+        let cur = self.current_task.ok_or(KernelError::SchedulerNotStarted)?;
+        let (kind, holder, count) = {
+            let q = self.queues.get(q_slot).ok_or(KernelError::InvalidHandle)?;
+            (q.kind, q.mutex_holder, q.recursive_count)
+        };
+        if kind != QueueKind::RecursiveMutex {
+            return Err(KernelError::InvalidQueueConfig);
+        }
+        if holder != Some(cur) || count == 0 {
+            return Err(KernelError::NotMutexOwner);
+        }
+        if count > 1 {
+            if let Some(q) = self.queues.get_mut(q_slot) {
+                q.recursive_count = count.saturating_sub(1);
+            }
+            return Ok(false);
+        }
+        if let Some(q) = self.queues.get_mut(q_slot) {
+            q.recursive_count = 0;
+        }
+        self.give_mutex_for_slot(handle, cur)?;
+        Ok(self.has_higher_ready_than_current())
+    }
+
+    /// Stores a NUL-terminated timer name on `handle`.
+    pub fn set_timer_name(&mut self, handle: GenHandle, name: &[u8]) {
+        if let Some(t) = self
+            .resolve_timer(handle)
+            .ok()
+            .and_then(|slot| self.timers.get_mut(slot))
+        {
+            t.name = [0; 16];
+            let limit = name.len().min(15);
+            if let (Some(dst), Some(src)) = (t.name.get_mut(..limit), name.get(..limit)) {
+                dst.copy_from_slice(src);
+            }
+        }
+    }
+
+    /// Returns a pointer to the timer's NUL-terminated name buffer.
+    #[must_use]
+    pub fn timer_name_ptr(&self, handle: GenHandle) -> Option<*const u8> {
+        let slot = self.resolve_timer(handle).ok()?;
+        Some(self.timers.get(slot)?.name.as_ptr())
+    }
+
+    /// Changes the period of `handle` and restarts it from `tick_count`.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidQueueConfig`] if `new_period == 0` or [`KernelError::InvalidHandle`].
+    pub fn change_timer_period(
+        &mut self,
+        handle: GenHandle,
+        new_period: TickType,
+    ) -> Result<(), KernelError> {
+        if new_period == 0 {
+            return Err(KernelError::InvalidQueueConfig);
+        }
+        let slot = self.resolve_timer(handle)?;
+        let now = self.tick_count;
+        let t = self
+            .timers
+            .get_mut(slot)
+            .ok_or(KernelError::InvalidHandle)?;
+        t.period_ticks = new_period;
+        t.active = true;
+        t.expiry_tick = now.wrapping_add(new_period);
+        Ok(())
+    }
+
+    /// Returns the configured period of timer `handle`.
+    #[must_use]
+    pub fn timer_period(&self, handle: GenHandle) -> Option<TickType> {
+        let slot = self.resolve_timer(handle).ok()?;
+        Some(self.timers.get(slot)?.period_ticks)
+    }
+
+    /// Returns `true` if timer `handle` is currently active.
+    #[must_use]
+    pub fn is_timer_active(&self, handle: GenHandle) -> bool {
+        self.resolve_timer(handle)
+            .ok()
+            .and_then(|s| self.timers.get(s))
+            .is_some_and(|t| t.active)
+    }
+
+    /// Updates the auto-reload mode of timer `handle`.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidHandle`] when `handle` is invalid or stale.
+    pub fn set_timer_reload_mode(
+        &mut self,
+        handle: GenHandle,
+        auto_reload: bool,
+    ) -> Result<(), KernelError> {
+        let slot = self.resolve_timer(handle)?;
+        let t = self
+            .timers
+            .get_mut(slot)
+            .ok_or(KernelError::InvalidHandle)?;
+        t.auto_reload = auto_reload;
+        Ok(())
+    }
+
+    /// Returns `Some(true)` for auto-reload, `Some(false)` for one-shot, or `None` if invalid.
+    #[must_use]
+    pub fn timer_reload_mode(&self, handle: GenHandle) -> Option<bool> {
+        let slot = self.resolve_timer(handle).ok()?;
+        Some(self.timers.get(slot)?.auto_reload)
+    }
+
+    /// Returns the expiry tick of timer `handle`.
+    #[must_use]
+    pub fn timer_expiry_time(&self, handle: GenHandle) -> Option<TickType> {
+        let slot = self.resolve_timer(handle).ok()?;
+        Some(self.timers.get(slot)?.expiry_tick)
+    }
+
+    /// Updates the opaque timer ID of timer `handle`.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidHandle`] when `handle` is invalid or stale.
+    pub fn set_timer_id(&mut self, handle: GenHandle, timer_id: usize) -> Result<(), KernelError> {
+        let slot = self.resolve_timer(handle)?;
+        let t = self
+            .timers
+            .get_mut(slot)
+            .ok_or(KernelError::InvalidHandle)?;
+        t.timer_id = timer_id;
+        Ok(())
+    }
+
+    /// Returns the timer service daemon task handle if registered.
+    #[must_use]
+    pub fn timer_daemon_handle(&self) -> Option<GenHandle> {
+        let slot = self.timer_service_task?;
+        let t = self.tasks.get(slot).filter(|t| t.occupied)?;
+        GenHandle::pack(slot, t.generation)
+    }
+
+    /// Queues a deferred function call for the timer daemon task.
+    /// Returns `true` if the timer daemon was woken and preempts current.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::QueueFull`] if the pended-call ring is full.
+    pub fn pend_function_call(
+        &mut self,
+        callback_addr: usize,
+        param1: usize,
+        param2: u32,
+    ) -> Result<bool, KernelError> {
+        if self.pended_len >= MAX_PENDED_CALLS {
+            return Err(KernelError::QueueFull);
+        }
+        if let Some(slot) = self.pended_calls.get_mut(self.pended_tail) {
+            *slot = Some(PendedFunctionCall {
+                callback_addr,
+                param1,
+                param2,
+            });
+        }
+        self.pended_tail = self.pended_tail.saturating_add(1) % MAX_PENDED_CALLS;
+        self.pended_len = self.pended_len.saturating_add(1);
+        Ok(self.wake_timer_service_task())
+    }
+
+    /// Pops the next deferred pended function call, if any.
+    pub fn pop_pended_call(&mut self) -> Option<PendedFunctionCall> {
+        if self.pended_len == 0 {
+            return None;
+        }
+        let call = self.pended_calls.get_mut(self.pended_head)?.take();
+        self.pended_head = self.pended_head.saturating_add(1) % MAX_PENDED_CALLS;
+        self.pended_len = self.pended_len.saturating_sub(1);
+        call
+    }
+
+    /// Returns the current bits of event group `handle`.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidHandle`] or [`KernelError::StaleHandle`].
+    pub fn event_group_get_bits(&self, handle: GenHandle) -> Result<EventBits, KernelError> {
+        let (slot, _) = self.resolve_event_group(handle)?;
+        Ok(self
+            .event_groups
+            .get(slot)
+            .ok_or(KernelError::InvalidHandle)?
+            .bits)
+    }
+
+    /// Deletes event group `handle`, marking its slot inactive.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidHandle`] or [`KernelError::StaleHandle`].
+    pub fn delete_event_group(&mut self, handle: GenHandle) -> Result<(), KernelError> {
+        let (slot, _) = self.resolve_event_group(handle)?;
+        if let Some(eg) = self.event_groups.get_mut(slot) {
+            eg.active = false;
+            eg.bits = 0;
+        }
+        Ok(())
+    }
+
+    /// Returns `true` once the scheduler has started and a current task exists.
+    #[must_use]
+    pub const fn is_scheduler_started(&self) -> bool {
+        self.current_task.is_some()
+    }
+
+    /// Returns `true` if the currently running task is the timer service daemon.
+    #[must_use]
+    pub fn is_current_task_timer_daemon(&self) -> bool {
+        self.current_task.is_some() && self.current_task == self.timer_service_task
     }
 
     /// Returns `true` if at least one software timer slot is occupied.
@@ -1650,6 +2269,383 @@ impl KernelState {
         Ok(NotifyTakeOutcome::Done(value))
     }
 
+    fn clear_stream_waiter(&mut self, task_slot: usize) {
+        for sb in &mut self.stream_buffers {
+            if sb.wait_send == Some(task_slot) {
+                sb.wait_send = None;
+            }
+            if sb.wait_recv == Some(task_slot) {
+                sb.wait_recv = None;
+            }
+        }
+    }
+
+    fn wake_stream_waiter(&mut self, task_slot: usize) -> bool {
+        let is_waiting = self.tasks.get(task_slot).is_some_and(|t| {
+            t.occupied
+                && matches!(
+                    t.state,
+                    TaskState::Delayed | TaskState::OverflowDelayed | TaskState::Blocked
+                )
+        });
+        if !is_waiting {
+            return false;
+        }
+        self.unlink_current_list(task_slot);
+        let prio = self.tasks.get(task_slot).map_or(0, |t| t.priority);
+        if let Some(tcb) = self.tasks.get_mut(task_slot) {
+            tcb.state = TaskState::Ready;
+        }
+        self.link_ready(task_slot, prio);
+        true
+    }
+
+    fn resolve_stream_buffer(&self, handle: GenHandle) -> Result<usize, KernelError> {
+        let slot = handle.slot();
+        let sb = self
+            .stream_buffers
+            .get(slot)
+            .ok_or(KernelError::InvalidHandle)?;
+        if !sb.occupied || sb.generation != handle.generation() {
+            return Err(KernelError::StaleHandle);
+        }
+        Ok(slot)
+    }
+
+    /// Creates a stream or message buffer in the static kernel arena.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidQueueConfig`] or [`KernelError::ArenaFull`].
+    pub fn create_stream_buffer(
+        &mut self,
+        capacity: usize,
+        trigger_level: usize,
+        is_message_buffer: bool,
+    ) -> Result<GenHandle, KernelError> {
+        if capacity == 0
+            || capacity > MAX_STREAM_BYTES
+            || trigger_level == 0
+            || trigger_level > capacity
+        {
+            return Err(KernelError::InvalidQueueConfig);
+        }
+        let slot = self
+            .stream_buffers
+            .iter()
+            .position(|sb| !sb.occupied)
+            .ok_or(KernelError::ArenaFull)?;
+        let generation = self.stream_buffers.get(slot).map_or(1, |sb| sb.generation);
+        if let Some(sb) = self.stream_buffers.get_mut(slot) {
+            *sb = StreamBufferSlot::empty();
+            sb.occupied = true;
+            sb.generation = generation;
+            sb.is_message_buffer = is_message_buffer;
+            sb.capacity = capacity;
+            sb.trigger_level = trigger_level;
+        }
+        GenHandle::pack(slot, generation).ok_or(KernelError::InvalidHandle)
+    }
+
+    /// Deletes a stream or message buffer, waking any waiting task.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidHandle`] or [`KernelError::StaleHandle`].
+    pub fn delete_stream_buffer(&mut self, handle: GenHandle) -> Result<(), KernelError> {
+        let slot = self.resolve_stream_buffer(handle)?;
+        let (ws, wr) = self
+            .stream_buffers
+            .get(slot)
+            .map_or((None, None), |sb| (sb.wait_send, sb.wait_recv));
+        for w in [ws, wr].into_iter().flatten() {
+            let prio = self.tasks.get(w).map_or(0, |t| t.priority);
+            if let Some(tcb) = self.tasks.get_mut(w) {
+                tcb.state = TaskState::Ready;
+            }
+            self.link_ready(w, prio);
+        }
+        if let Some(sb) = self.stream_buffers.get_mut(slot) {
+            sb.occupied = false;
+            sb.generation = sb.generation.wrapping_add(1).max(1);
+            sb.len = 0;
+            sb.wait_send = None;
+            sb.wait_recv = None;
+        }
+        Ok(())
+    }
+
+    /// Sends bytes (or a framed message) into a stream/message buffer from task context.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] on invalid/stale handle or scheduler not started when blocking.
+    pub fn stream_buffer_send(
+        &mut self,
+        handle: GenHandle,
+        data: &[u8],
+        timeout: TickType,
+    ) -> Result<StreamOutcome, KernelError> {
+        let slot = self.resolve_stream_buffer(handle)?;
+        let (is_msg, sent) = {
+            let sb = self
+                .stream_buffers
+                .get_mut(slot)
+                .ok_or(KernelError::InvalidHandle)?;
+            if sb.is_message_buffer {
+                let ok = sb.send_message(data);
+                (true, if ok { data.len() } else { 0 })
+            } else {
+                (false, sb.push_bytes(data))
+            }
+        };
+        if sent > 0 || data.is_empty() {
+            let wake_recv = {
+                let sb = self
+                    .stream_buffers
+                    .get_mut(slot)
+                    .ok_or(KernelError::InvalidHandle)?;
+                let should_wake = if is_msg {
+                    sb.len > 0
+                } else {
+                    sb.len >= sb.trigger_level
+                };
+                if should_wake {
+                    sb.wait_recv.take()
+                } else {
+                    None
+                }
+            };
+            if wake_recv.is_some_and(|w_slot| self.wake_stream_waiter(w_slot)) {
+                self.current_task = self.pick_highest_ready_slot();
+            }
+            return Ok(StreamOutcome::Completed(sent));
+        }
+        if timeout == 0 {
+            return Ok(StreamOutcome::Completed(0));
+        }
+        let cur = self.current_task.ok_or(KernelError::SchedulerNotStarted)?;
+        if let Some(sb) = self.stream_buffers.get_mut(slot) {
+            sb.wait_send = Some(cur);
+        }
+        self.delay_current(timeout)?;
+        Ok(StreamOutcome::Blocked)
+    }
+
+    /// Sends bytes (or a framed message) from ISR context.
+    /// Returns `(bytes_written, higher_priority_task_woken)`.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidHandle`] or [`KernelError::StaleHandle`].
+    pub fn stream_buffer_send_from_isr(
+        &mut self,
+        handle: GenHandle,
+        data: &[u8],
+    ) -> Result<(usize, bool), KernelError> {
+        let slot = self.resolve_stream_buffer(handle)?;
+        let (is_msg, sent) = {
+            let sb = self
+                .stream_buffers
+                .get_mut(slot)
+                .ok_or(KernelError::InvalidHandle)?;
+            if sb.is_message_buffer {
+                let ok = sb.send_message(data);
+                (true, if ok { data.len() } else { 0 })
+            } else {
+                (false, sb.push_bytes(data))
+            }
+        };
+        let mut woke_higher = false;
+        if sent > 0 {
+            let wake_recv = {
+                let sb = self
+                    .stream_buffers
+                    .get_mut(slot)
+                    .ok_or(KernelError::InvalidHandle)?;
+                let should_wake = if is_msg {
+                    sb.len > 0
+                } else {
+                    sb.len >= sb.trigger_level
+                };
+                if should_wake {
+                    sb.wait_recv.take()
+                } else {
+                    None
+                }
+            };
+            if wake_recv.is_some_and(|w_slot| self.wake_stream_waiter(w_slot)) {
+                woke_higher = self.has_higher_ready_than_current();
+            }
+        }
+        Ok((sent, woke_higher))
+    }
+
+    /// Receives bytes (or a framed message) from a stream/message buffer in task context.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] on invalid/stale handle or scheduler not started when blocking.
+    pub fn stream_buffer_receive(
+        &mut self,
+        handle: GenHandle,
+        out: &mut [u8],
+        timeout: TickType,
+    ) -> Result<StreamOutcome, KernelError> {
+        let slot = self.resolve_stream_buffer(handle)?;
+        let read = {
+            let sb = self
+                .stream_buffers
+                .get_mut(slot)
+                .ok_or(KernelError::InvalidHandle)?;
+            if sb.is_message_buffer {
+                sb.receive_message(out).unwrap_or(0)
+            } else {
+                sb.pop_bytes(out)
+            }
+        };
+        if read > 0 || out.is_empty() {
+            let wake_send = self
+                .stream_buffers
+                .get_mut(slot)
+                .and_then(|sb| sb.wait_send.take());
+            if wake_send.is_some_and(|w_slot| self.wake_stream_waiter(w_slot)) {
+                self.current_task = self.pick_highest_ready_slot();
+            }
+            return Ok(StreamOutcome::Completed(read));
+        }
+        if timeout == 0 {
+            return Ok(StreamOutcome::Completed(0));
+        }
+        let cur = self.current_task.ok_or(KernelError::SchedulerNotStarted)?;
+        if let Some(sb) = self.stream_buffers.get_mut(slot) {
+            sb.wait_recv = Some(cur);
+        }
+        self.delay_current(timeout)?;
+        Ok(StreamOutcome::Blocked)
+    }
+
+    /// Receives bytes (or a framed message) from ISR context.
+    /// Returns `(bytes_read, higher_priority_task_woken)`.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidHandle`] or [`KernelError::StaleHandle`].
+    pub fn stream_buffer_receive_from_isr(
+        &mut self,
+        handle: GenHandle,
+        out: &mut [u8],
+    ) -> Result<(usize, bool), KernelError> {
+        let slot = self.resolve_stream_buffer(handle)?;
+        let read = {
+            let sb = self
+                .stream_buffers
+                .get_mut(slot)
+                .ok_or(KernelError::InvalidHandle)?;
+            if sb.is_message_buffer {
+                sb.receive_message(out).unwrap_or(0)
+            } else {
+                sb.pop_bytes(out)
+            }
+        };
+        let mut woke_higher = false;
+        if read > 0 {
+            let wake_send = self
+                .stream_buffers
+                .get_mut(slot)
+                .and_then(|sb| sb.wait_send.take());
+            if wake_send.is_some_and(|w_slot| self.wake_stream_waiter(w_slot)) {
+                woke_higher = self.has_higher_ready_than_current();
+            }
+        }
+        Ok((read, woke_higher))
+    }
+
+    /// Resets a stream/message buffer to empty if no task is blocked on it.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidHandle`], [`KernelError::StaleHandle`], or [`KernelError::QueueFull`].
+    pub fn stream_buffer_reset(&mut self, handle: GenHandle) -> Result<(), KernelError> {
+        let slot = self.resolve_stream_buffer(handle)?;
+        let ok = self
+            .stream_buffers
+            .get_mut(slot)
+            .ok_or(KernelError::InvalidHandle)?
+            .reset();
+        if ok {
+            Ok(())
+        } else {
+            Err(KernelError::QueueFull)
+        }
+    }
+
+    /// Returns readable bytes in stream/message buffer `handle`.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidHandle`] or [`KernelError::StaleHandle`].
+    pub fn stream_buffer_bytes_available(&self, handle: GenHandle) -> Result<usize, KernelError> {
+        let slot = self.resolve_stream_buffer(handle)?;
+        Ok(self
+            .stream_buffers
+            .get(slot)
+            .ok_or(KernelError::InvalidHandle)?
+            .bytes_available())
+    }
+
+    /// Returns free bytes in stream/message buffer `handle`.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidHandle`] or [`KernelError::StaleHandle`].
+    pub fn stream_buffer_spaces_available(&self, handle: GenHandle) -> Result<usize, KernelError> {
+        let slot = self.resolve_stream_buffer(handle)?;
+        Ok(self
+            .stream_buffers
+            .get(slot)
+            .ok_or(KernelError::InvalidHandle)?
+            .spaces_available())
+    }
+
+    /// Updates `trigger_level` for stream buffer `handle`.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidQueueConfig`] or [`KernelError::InvalidHandle`].
+    pub fn stream_buffer_set_trigger_level(
+        &mut self,
+        handle: GenHandle,
+        level: usize,
+    ) -> Result<(), KernelError> {
+        let slot = self.resolve_stream_buffer(handle)?;
+        let sb = self
+            .stream_buffers
+            .get_mut(slot)
+            .ok_or(KernelError::InvalidHandle)?;
+        if level == 0 || level > sb.capacity {
+            return Err(KernelError::InvalidQueueConfig);
+        }
+        sb.trigger_level = level;
+        Ok(())
+    }
+
+    /// Returns `true` if stream/message buffer `handle` is empty.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidHandle`] or [`KernelError::StaleHandle`].
+    pub fn stream_buffer_is_empty(&self, handle: GenHandle) -> Result<bool, KernelError> {
+        let slot = self.resolve_stream_buffer(handle)?;
+        Ok(self
+            .stream_buffers
+            .get(slot)
+            .ok_or(KernelError::InvalidHandle)?
+            .is_empty())
+    }
+
+    /// Returns `true` if stream/message buffer `handle` is full.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidHandle`] or [`KernelError::StaleHandle`].
+    pub fn stream_buffer_is_full(&self, handle: GenHandle) -> Result<bool, KernelError> {
+        let slot = self.resolve_stream_buffer(handle)?;
+        Ok(self
+            .stream_buffers
+            .get(slot)
+            .ok_or(KernelError::InvalidHandle)?
+            .is_full())
+    }
+
     fn set_effective_priority(&mut self, slot: usize, new_prio: u8) {
         let Some((old_prio, state)) = self.tasks.get(slot).map(|t| (t.priority, t.state)) else {
             return;
@@ -1677,6 +2673,7 @@ impl KernelState {
         let prio = self.tasks.get(slot).map_or(0, |t| t.priority);
         let sort_key = TickType::MAX.saturating_sub(u32::from(prio));
         self.unlink_current_list(slot);
+        self.clear_stream_waiter(slot);
         if let Some(tcb) = self.tasks.get_mut(slot) {
             tcb.state = TaskState::Blocked;
         }
@@ -1697,6 +2694,7 @@ impl KernelState {
         let prio = self.tasks.get(slot).map_or(0, |t| t.priority);
         let sort_key = TickType::MAX.saturating_sub(u32::from(prio));
         self.unlink_current_list(slot);
+        self.clear_stream_waiter(slot);
         if let Some(tcb) = self.tasks.get_mut(slot) {
             tcb.state = TaskState::Blocked;
         }
@@ -2032,5 +3030,298 @@ mod tests {
         // SP encroaching into the bottom 64-byte PendSV frame headroom fails before push.
         assert!(!kernel.check_stack_bounds(slot, 0x2000_1020));
         assert!(!kernel.check_stack_bounds(slot, 0x2000_0FF0));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::let_underscore_untyped,
+        clippy::let_underscore_must_use,
+        reason = "Comprehensive multi-task kernel state machine scenario test"
+    )]
+    fn tier1_scheduler_task_queue_recursive_mutex_timer_and_event_group() {
+        let mut k = KernelState::new();
+        assert_eq!(k.scheduler_state(), 1);
+
+        let low = k.create_task(b"low", 1, 0, 0, 0, 0).expect("low");
+        let high = k.create_task(b"high", 3, 0, 0, 0, 0).expect("high");
+        assert_eq!(k.num_tasks(), 2);
+        assert_eq!(k.start_scheduler().expect("start"), high);
+        assert_eq!(k.scheduler_state(), 2);
+        assert_eq!(k.task_state_code(high), 0); // eRunning
+        assert_eq!(k.task_state_code(low), 1); // eReady
+
+        // Task name & priority get/set + abort_delay
+        let name_ptr = k.task_name_ptr(Some(low)).expect("name");
+        assert!(!name_ptr.is_null());
+        assert!(k.task_info(low).expect("info").name.starts_with(b"low\0"));
+        assert_eq!(k.task_priority(Some(low)), Ok(1));
+        assert!(!k.set_task_priority(Some(low), 2).expect("set prio 2"));
+        assert!(k.set_task_priority(Some(low), 4).expect("set prio 4"));
+        assert!(!k.set_task_priority(Some(low), 2).expect("restore prio 2"));
+        assert_eq!(k.task_priority(Some(low)), Ok(2));
+
+        // Delay current (high), then abort_delay from low
+        k.delay_current(5).expect("delay");
+        assert_eq!(k.task_state_code(high), 2); // eBlocked
+        assert_eq!(k.current_handle(), Some(low));
+        assert!(k.abort_delay(high).expect("abort delay"));
+        assert_eq!(k.select_next_task(), Some(high));
+
+        // SuspendAll / ResumeAll defers ticks and replays them
+        k.suspend_all();
+        assert_eq!(k.scheduler_state(), 0);
+        assert!(!k.advance_tick());
+        assert!(!k.advance_tick());
+        assert_eq!(k.select_next_task(), Some(high));
+        let _ = k.resume_all();
+        assert_eq!(k.scheduler_state(), 2);
+
+        // Recursive mutex: nested acquire + contention + priority inheritance + release
+        let rmtx = k
+            .create_queue_with_kind(1, 0, QueueKind::RecursiveMutex)
+            .expect("rmtx");
+        assert_eq!(k.mutex_holder(rmtx), Ok(None));
+        // Switch to low, acquire recursively twice
+        k.delay_current(10).expect("delay high");
+        assert_eq!(k.current_handle(), Some(low));
+        assert_eq!(k.take_recursive_mutex(rmtx, 0), Ok(QueueOutcome::Completed));
+        assert_eq!(k.take_recursive_mutex(rmtx, 0), Ok(QueueOutcome::Completed));
+        assert_eq!(k.mutex_holder(rmtx), Ok(Some(low)));
+        assert_eq!(k.give_recursive_mutex(rmtx), Ok(false));
+        assert_eq!(k.mutex_holder(rmtx), Ok(Some(low)));
+        assert!(!k.give_recursive_mutex(rmtx).expect("final give"));
+        assert_eq!(k.mutex_holder(rmtx), Ok(None));
+
+        // Counting semaphore, queue peek/reset/delete
+        let csem = k.create_counting_semaphore(4, 2).expect("csem");
+        assert_eq!(k.queue_messages_waiting(csem), Ok(2));
+        assert_eq!(k.queue_spaces_available(csem), Ok(2));
+        assert_eq!(k.queue_reset(csem, false), Ok(false));
+        assert_eq!(k.queue_messages_waiting(csem), Ok(0));
+        k.delete_queue(csem).expect("delete");
+        assert_eq!(
+            k.queue_messages_waiting(csem),
+            Err(KernelError::StaleHandle)
+        );
+
+        // Pended function calls
+        assert!(k.register_timer_service_task(low).is_ok());
+        assert_eq!(k.timer_daemon_handle(), Some(low));
+        assert!(k.is_current_task_timer_daemon());
+        assert!(k.pend_function_call(0x1000, 0x2000, 99).is_ok());
+        let call = k.pop_pended_call().expect("pop pended");
+        assert_eq!(call.callback_addr, 0x1000);
+        assert_eq!(call.param1, 0x2000);
+        assert_eq!(call.param2, 99);
+        assert!(k.pop_pended_call().is_none());
+
+        // Event group get/delete
+        let eg = k.create_event_group().expect("eg");
+        assert_eq!(k.event_group_set_bits(eg, 0x55), Ok(0x55));
+        assert_eq!(k.event_group_get_bits(eg), Ok(0x55));
+        k.delete_event_group(eg).expect("del eg");
+        assert_eq!(k.event_group_get_bits(eg), Err(KernelError::StaleHandle));
+
+        // Stack guard info & bounds checks
+        let t_guarded = k
+            .create_task(b"grd", 1, 0, 0, 0x2000_2000, 128)
+            .expect("grd");
+        k.set_task_stack(t_guarded, 0x2000_2180, Some(7));
+        assert_eq!(k.task_heap_offset(Some(t_guarded)), Some(7));
+        assert!(k.check_stack_bounds(t_guarded.slot(), 0x2000_2180));
+        k.delete_task(Some(t_guarded)).expect("del guarded");
+
+        // Stream buffer kernel error/ISR/reset paths
+        assert_eq!(
+            k.create_stream_buffer(0, 1, false),
+            Err(KernelError::InvalidQueueConfig)
+        );
+        let sb = k.create_stream_buffer(16, 2, false).expect("sb");
+        assert_eq!(
+            k.stream_buffer_send(sb, b"abcd", 0),
+            Ok(StreamOutcome::Completed(4))
+        );
+        assert_eq!(k.stream_buffer_bytes_available(sb), Ok(4));
+        assert_eq!(k.stream_buffer_spaces_available(sb), Ok(12));
+        assert_eq!(k.stream_buffer_is_empty(sb), Ok(false));
+        assert_eq!(k.stream_buffer_is_full(sb), Ok(false));
+        assert_eq!(k.stream_buffer_set_trigger_level(sb, 1), Ok(()));
+        assert_eq!(
+            k.stream_buffer_set_trigger_level(sb, 0),
+            Err(KernelError::InvalidQueueConfig)
+        );
+        let mut rx = [0u8; 2];
+        assert_eq!(
+            k.stream_buffer_receive(sb, &mut rx, 0),
+            Ok(StreamOutcome::Completed(2))
+        );
+        assert_eq!(&rx, b"ab");
+        assert_eq!(k.stream_buffer_send_from_isr(sb, b"ef"), Ok((2, false)));
+        assert_eq!(
+            k.stream_buffer_receive_from_isr(sb, &mut rx),
+            Ok((2, false))
+        );
+        assert_eq!(&rx, b"cd");
+        assert!(k.stream_buffer_reset(sb).is_ok());
+        assert!(k.delete_stream_buffer(sb).is_ok());
+        assert_eq!(
+            k.stream_buffer_bytes_available(sb),
+            Err(KernelError::StaleHandle)
+        );
+
+        // Multi-task blocking & wakeup coverage: Queue, Mutex, EventGroup, Notify, Timer, StreamBuffer
+        let t1 = k.create_task(b"t1", 2, 0, 0, 0, 0).expect("t1");
+        let t2 = k.create_task(b"t2", 1, 0, 0, 0, 0).expect("t2");
+        let _ = k.set_task_priority(Some(low), 1);
+        let _ = k.select_next_task();
+        assert_eq!(k.current_handle(), Some(t1));
+
+        // 1. Queue full -> t1 blocks on send, t2 receives & wakes t1
+        let q = k.create_queue(1, 4).expect("q");
+        assert_eq!(
+            k.queue_send(q, &[1, 2, 3, 4], 0, false),
+            Ok(QueueOutcome::Completed)
+        );
+        let mut peek = [0u8; 4];
+        assert_eq!(k.queue_peek(q, &mut peek), Ok(()));
+        assert_eq!(peek, [1, 2, 3, 4]);
+        assert_eq!(
+            k.queue_send(q, &[5, 6, 7, 8], 5, false),
+            Ok(QueueOutcome::Blocked)
+        );
+        assert_eq!(k.current_handle(), Some(t2));
+        let mut rx_q = [0u8; 4];
+        assert_eq!(
+            k.queue_receive(q, &mut rx_q, 0),
+            Ok(QueueOutcome::Completed)
+        );
+        assert_eq!(rx_q, [1, 2, 3, 4]);
+        assert_eq!(k.select_next_task(), Some(t1));
+
+        // 2. RecursiveMutex contention & priority inheritance
+        let rm = k
+            .create_queue_with_kind(1, 0, QueueKind::RecursiveMutex)
+            .expect("rm");
+        assert_eq!(
+            k.queue_send(q, &[9, 9, 9, 9], 0, false),
+            Ok(QueueOutcome::Completed)
+        );
+        // t1 blocks on empty q2 so t2 can take rm
+        let q2 = k.create_queue(1, 4).expect("q2");
+        assert_eq!(k.queue_receive(q2, &mut rx_q, 5), Ok(QueueOutcome::Blocked));
+        assert_eq!(k.current_handle(), Some(t2));
+        assert_eq!(k.take_recursive_mutex(rm, 0), Ok(QueueOutcome::Completed));
+        // Wake t1 via q2
+        assert_eq!(
+            k.queue_send(q2, &[1, 1, 1, 1], 0, false),
+            Ok(QueueOutcome::Completed)
+        );
+        assert_eq!(k.select_next_task(), Some(t1));
+        assert_eq!(k.take_recursive_mutex(rm, 5), Ok(QueueOutcome::Blocked));
+        assert_eq!(k.task_priority(Some(t2)), Ok(2)); // Inherited t1's priority
+        assert!(!k.give_recursive_mutex(rm).expect("give rm"));
+        assert_eq!(k.task_priority(Some(t2)), Ok(1)); // Restored base priority
+        assert_eq!(k.current_handle(), Some(t1));
+        assert!(!k.give_recursive_mutex(rm).expect("t1 give rm"));
+
+        // 3. Timer pop_due_timer one-shot & auto-reload
+        let tmr_one = k.create_timer(2, false, 11, 0x1000).expect("tmr_one");
+        let tmr_auto = k.create_timer(2, true, 22, 0x2000).expect("tmr_auto");
+        k.set_timer_name(tmr_one, b"one");
+        assert!(k.timer_name_ptr(tmr_one).is_some());
+        k.start_timer(tmr_one).expect("start one");
+        k.start_timer(tmr_auto).expect("start auto");
+        assert!(k.is_timer_active(tmr_one));
+        k.set_timer_reload_mode(tmr_one, false).expect("reload");
+        assert_eq!(k.timer_reload_mode(tmr_one), Some(false));
+        k.set_timer_id(tmr_one, 33).expect("set id");
+        assert_eq!(k.timer_id(tmr_one), Some(33));
+        assert!(k.timer_expiry_time(tmr_one).is_some());
+        let _ = k.advance_tick();
+        let _ = k.advance_tick();
+        assert_eq!(k.pop_due_timer(), Some((tmr_one, 0x1000)));
+        assert!(!k.is_timer_active(tmr_one));
+        assert_eq!(k.pop_due_timer(), Some((tmr_auto, 0x2000)));
+        assert!(k.is_timer_active(tmr_auto));
+        assert_eq!(k.pop_due_timer(), None);
+        k.delete_timer(tmr_one).expect("del one");
+        k.delete_timer(tmr_auto).expect("del auto");
+
+        // 4. Task notifications (all actions + wait/take blocking)
+        assert!(k.notify_task(t1, 0x0F, 1, None).expect("eSetBits").0);
+        assert!(k.notify_task(t1, 0, 2, None).expect("eIncrement").0);
+        assert!(
+            k.notify_task(t1, 42, 3, None)
+                .expect("eSetValueWithOverwrite")
+                .0
+        );
+        assert!(
+            !k.notify_task(t1, 99, 4, None)
+                .expect("eSetValueWithoutOverwrite")
+                .0
+        );
+        assert_eq!(
+            k.notify_wait(0, !0u32, 0, false),
+            Ok(NotifyWaitOutcome::Done {
+                received: true,
+                value: 42
+            })
+        );
+        assert!(k.notify_task(t1, 0, 2, None).expect("eIncrement2").0);
+        assert_eq!(
+            k.notify_take(true, 0, false),
+            Ok(NotifyTakeOutcome::Done(1))
+        );
+
+        // 5. EventGroup blocking wait woken by set_bits
+        let eg2 = k.create_event_group().expect("eg2");
+        assert_eq!(
+            k.event_group_wait_bits(eg2, 0b11, true, true, 5, false),
+            Ok(EventWaitOutcome::Blocked)
+        );
+        assert_eq!(k.event_group_set_bits(eg2, 0b11), Ok(0)); // cleared on exit by waiter
+        assert_eq!(k.select_next_task(), Some(t1));
+        assert_eq!(
+            k.event_group_wait_bits(eg2, 0b11, true, true, 0, true),
+            Ok(EventWaitOutcome::Satisfied(0b11))
+        );
+        k.delete_event_group(eg2).expect("del eg2");
+
+        // 6. StreamBuffer timeout & delete_task clear stale wait_recv / wait_send
+        let sb2 = k.create_stream_buffer(4, 1, false).expect("sb2");
+        let mut sbuf = [0u8; 4];
+        assert_eq!(
+            k.stream_buffer_receive(sb2, &mut sbuf, 2),
+            Ok(StreamOutcome::Blocked)
+        );
+        let _ = k.advance_tick();
+        let _ = k.advance_tick();
+        assert_eq!(k.select_next_task(), Some(t1));
+        // Timed out -> wait_recv cleared; subsequent send must not touch running t1.
+        assert_eq!(
+            k.stream_buffer_send(sb2, b"ok", 0),
+            Ok(StreamOutcome::Completed(2))
+        );
+        assert_eq!(k.task_state_code(t1), 0); // still Running
+
+        // Fill sb2, block a third task on send, then delete it -> wait_send cleared.
+        assert_eq!(
+            k.stream_buffer_send(sb2, b"12", 0),
+            Ok(StreamOutcome::Completed(2))
+        );
+        let t3 = k.create_task(b"t3", 3, 0, 0, 0, 0).expect("t3");
+        let _ = k.select_next_task();
+        assert_eq!(
+            k.stream_buffer_send(sb2, b"x", 10),
+            Ok(StreamOutcome::Blocked)
+        );
+        k.delete_task(Some(t3)).expect("delete blocked sender");
+        assert_eq!(
+            k.stream_buffer_receive(sb2, &mut sbuf, 0),
+            Ok(StreamOutcome::Completed(4))
+        );
+        assert_eq!(k.task_state_code(t3), 4); // eDeleted
+        k.delete_stream_buffer(sb2).expect("del sb2");
     }
 }
