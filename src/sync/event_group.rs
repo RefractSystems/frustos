@@ -140,20 +140,22 @@ impl EventGroup {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "Unit tests exercise TaskContext::assume and static constructors"
-)]
 mod tests {
     use super::*;
     use crate::port::reset_test_port;
 
-    static mut STATIC_EG_CTRL: StaticEventGroup = StaticEventGroup::new();
+    struct TestStatic<T>(core::cell::UnsafeCell<T>);
+    // SAFETY: Unit test owns exclusive access to static event group buffer.
+    unsafe impl<T> Sync for TestStatic<T> {}
+
+    static STATIC_EG_CTRL: TestStatic<StaticEventGroup> =
+        TestStatic(core::cell::UnsafeCell::new(StaticEventGroup::new()));
 
     #[test]
     fn event_group_set_clear_wait_and_sync() {
         reset_test_port();
         crate::sync::ensure_test_task_running();
+        // SAFETY: Unit test runs in a valid task context.
         let ctx = unsafe { TaskContext::assume() };
         let eg = EventGroup::new(&ctx).expect("event group");
         assert_ne!(eg.raw_handle().to_raw_u32(), 0);
@@ -163,12 +165,9 @@ mod tests {
         assert_eq!(eg.clear(&ctx, 0b0100), 0b0100);
         assert_eq!(eg.sync(&ctx, 0b0011, 0b0011, 0), 0b0011);
 
-        #[expect(
-            static_mut_refs,
-            reason = "Test owns exclusive static event group storage"
-        )]
-        let seg = unsafe { EventGroup::new_static(&ctx, &mut STATIC_EG_CTRL) }
-            .expect("static event group");
+        // SAFETY: Unit test owns exclusive access to STATIC_EG_CTRL.
+        let ctrl = unsafe { &mut *STATIC_EG_CTRL.0.get() };
+        let seg = EventGroup::new_static(&ctx, ctrl).expect("static event group");
         assert_eq!(seg.set(&ctx, 0x0F), 0x0F);
     }
 
@@ -176,6 +175,7 @@ mod tests {
     #[should_panic(expected = "reserved event control bits set")]
     fn event_group_rejects_reserved_control_bits() {
         reset_test_port();
+        // SAFETY: Unit test runs in a valid task context.
         let ctx = unsafe { TaskContext::assume() };
         let eg = EventGroup::new(&ctx).expect("event group");
         assert_eq!(eg.set(&ctx, 0x0100_0000), 0);

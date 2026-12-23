@@ -270,7 +270,18 @@ These three paired demos prove **1:1 C-ABI + native Rust interoperability** acro
 | :---: | :---: |
 | ![GD32W515 ST7735S LCD 3D Scene](docs/images/gd32w515_eval_lcd.webp) | ![EFR32MG21 Sharp Memory LCD 3D Scene](docs/images/efr32mg21_wstk_lcd.webp) |
 
-### 4. Standalone Parity & Safety Scenarios
+### 4. Multi-MCU Heterogeneous Topologies & C-vs-FRustOS ABA Heisenbug
+
+| Scenario | Topology | Why We Test It | Test Target |
+| --- | --- | --- | --- |
+| **4-MCU Gateway ABA Heisenbug (C vs. FRustOS)** | `S32K144` (UART) → `STM32G474` (FDCAN) → `RA6M5` (ETHERC0) → `RT1062` (ENET) | Compiles `tests/stm32g474_aba_guest.c` once and links against C FreeRTOS (`heap_4.c`) vs. `libfreertos_rs.a`: C FreeRTOS reuses the deleted TCB address (`STM32G474_PHANTOM_WAKE` → `RA6M5_CANFD_RX_BAD`), while FRustOS `GenHandle` rejects it (`STM32G474_STALE_HANDLE_REJECTED` → `RT1062_ETH_RX_OK`) | `//tests/native_integration/tests/transport:frustos_gateway_aba` |
+| **4-MCU Heterogeneous Gateway** | `S32K144` → `STM32G474` → `RA6M5` → `RT1062` | Verifies UART → FDCAN → Ethernet bridging across NXP, ST, and Renesas | `//tests/native_integration/tests/transport:frustos_gateway_s32k144_g474_ra6m5_rt1062` |
+| **4-MCU STM32 Chain** | `STM32F439` → `STM32H743` → `STM32H753` → `STM32H757` | Multi-hop Cortex-M4/M7 chain across STM32 families | `//tests/native_integration/tests/transport:frustos_chain_f439_h743_h753_h757` |
+| **4-MCU Cross-Vendor Ring** | `STM32F427` → `STM32F745` → `STM32F765` → `SAME70` | Cross-vendor ST + Microchip Cortex-M4/M7 ring | `//tests/native_integration/tests/transport:frustos_ring_f427_f745_f765_same70` |
+| **Dual-Vendor Wireless Pair** | `STM32WB55` ↔ `CC3235SF` | ST + TI dual-MCU wireless pair | `//tests/native_integration/tests/transport:frustos_pair_stm32wb55_cc3235sf` |
+| **4-MCU Wireless Mesh** | `ESP32-H2` ↔ `CC1354P10` ↔ `QCA4020` ↔ `QCC743` | Cross-vendor RISC-V + Cortex-M33 wireless bridge (Espressif, TI, Qualcomm) | `//tests/native_integration/tests/transport:frustos_wireless_esp32h2_cc1354_qca4020_qcc743` |
+
+### 5. Standalone Parity & Safety Scenarios
 
 `.github/workflows/freertos-rs-ci.yml` also stages `scripts/build_demos.sh` and runs:
 * `virtmcu-scenario.usda` — nRF52840 parity against upstream C FreeRTOS
@@ -281,17 +292,24 @@ These three paired demos prove **1:1 C-ABI + native Rust interoperability** acro
 
 ## Supported Targets & Multi-Architecture Matrix
 
-| Vendor | SoC / MCU | ISA / Target | Clock | `freertos-rs` Port |
-| --- | --- | --- | ---: | --- |
-| **GigaDevice** | GD32W515 | ARM Cortex-M33 (`thumbv8m.main-none-eabihf`) | 25 MHz | `cortex_m33.rs` (`vPortConfigureSysTick`) |
-| **Nordic** | nRF9160 / nRF54L15 | ARM Cortex-M33 (`thumbv8m.main-none-eabihf`) | 64 MHz | `cortex_m33.rs` |
-| **Silicon Labs** | EFR32MG21 | ARM Cortex-M33 (`thumbv8m.main-none-eabihf`) | 38.4 MHz | `cortex_m33.rs` (`vPortConfigureSysTick`) |
-| **Nordic** | nRF52840 | ARM Cortex-M4F (`thumbv7em-none-eabihf`) | 64 MHz | `cortex_m4.rs` |
-| **ST** | STM32F405 | ARM Cortex-M4F (`thumbv7em-none-eabihf`) | 16 MHz | `cortex_m4.rs` (`vPortConfigureSysTick`) |
-| **NXP** | S32K344 | ARM Cortex-M7 (`thumbv7em-none-eabihf`) | 160 MHz | `cortex_m4.rs` (`vPortConfigureSysTick`) |
-| **NXP** | S32G274A | ARM Cortex-M7 (`thumbv7em-none-eabihf`) | 400 MHz | `cortex_m4.rs` (`vPortConfigureSysTick`) |
-| **ST** | STM32F030 | ARM Cortex-M0+ (`thumbv6m-none-eabi`) | 48 MHz | `cortex_m0.rs` |
-| **Espressif** | ESP32-C6 | RISC-V RV32IMAC (`riscv32imac-unknown-none-elf`) | 16 MHz | `riscv32.rs` |
+| Vendor | SoC / MCU | ISA / Target | `freertos-rs` Port |
+| --- | --- | --- | --- |
+| **ST** | STM32F030 | ARM Cortex-M0+ (`thumbv6m-none-eabi`) | `cortex_m0.rs` |
+| **ST** | STM32F405, STM32F427, STM32F439, STM32G474, STM32WB55 | ARM Cortex-M4F (`thumbv7em-none-eabihf`) | `cortex_m4.rs` (`vPortConfigureSysTick`) |
+| **ST** | STM32F745, STM32F765, STM32H743, STM32H753, STM32H757 | ARM Cortex-M7 (`thumbv7em-none-eabihf`) | `cortex_m4.rs` |
+| **NXP** | S32K144 | ARM Cortex-M4F (`thumbv7em-none-eabihf`) | `cortex_m4.rs` |
+| **NXP** | S32K344, S32G274A, i.MX RT1062 | ARM Cortex-M7 (`thumbv7em-none-eabihf`) | `cortex_m4.rs` (`vPortConfigureSysTick`) |
+| **Nordic** | nRF52840 | ARM Cortex-M4F (`thumbv7em-none-eabihf`) | `cortex_m4.rs` |
+| **Nordic** | nRF9160, nRF54L15 | ARM Cortex-M33 (`thumbv8m.main-none-eabihf`) | `cortex_m33.rs` |
+| **Silicon Labs** | EFR32MG21 | ARM Cortex-M33 (`thumbv8m.main-none-eabihf`) | `cortex_m33.rs` (`vPortConfigureSysTick`) |
+| **GigaDevice** | GD32W515 | ARM Cortex-M33 (`thumbv8m.main-none-eabihf`) | `cortex_m33.rs` (`vPortConfigureSysTick`) |
+| **Renesas** | RA6M5 | ARM Cortex-M33 (`thumbv8m.main-none-eabihf`) | `cortex_m33.rs` |
+| **Microchip** | SAME70 | ARM Cortex-M7 (`thumbv7em-none-eabihf`) | `cortex_m4.rs` |
+| **TI** | CC3235SF | ARM Cortex-M4 (`thumbv7em-none-eabihf`) | `cortex_m4.rs` |
+| **TI** | CC1354P10 | ARM Cortex-M33 (`thumbv8m.main-none-eabihf`) | `cortex_m33.rs` |
+| **Qualcomm** | QCA4020 | ARM Cortex-M4 (`thumbv7em-none-eabihf`) | `cortex_m4.rs` |
+| **Qualcomm** | QCC743 | RISC-V RV32IMAC (`riscv32imac-unknown-none-elf`) | `riscv32.rs` |
+| **Espressif** | ESP32-C6, ESP32-H2 | RISC-V RV32IMAC (`riscv32imac-unknown-none-elf`) | `riscv32.rs` |
 
 ---
 

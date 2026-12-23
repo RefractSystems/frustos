@@ -144,20 +144,22 @@ impl<T> Drop for MutexGuard<'_, T> {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "Unit tests exercise TaskContext::assume and static constructors"
-)]
 mod tests {
     use super::*;
     use crate::port::reset_test_port;
 
-    static mut STATIC_MTX_CTRL: StaticQueue = StaticQueue::new();
+    struct TestStatic<T>(core::cell::UnsafeCell<T>);
+    // SAFETY: Unit test owns exclusive access to static mutex buffer.
+    unsafe impl<T> Sync for TestStatic<T> {}
+
+    static STATIC_MTX_CTRL: TestStatic<StaticQueue> =
+        TestStatic(core::cell::UnsafeCell::new(StaticQueue::new()));
 
     #[test]
     fn mutex_lock_unlock_and_try_lock() {
         reset_test_port();
         crate::sync::ensure_test_task_running();
+        // SAFETY: Unit test runs in a valid task context.
         let ctx = unsafe { TaskContext::assume() };
         let m = Mutex::new(&ctx, 10_u32).expect("mutex created");
         assert_ne!(m.raw_handle().to_raw_u32(), 0);
@@ -177,10 +179,11 @@ mod tests {
     fn static_mutex_works() {
         reset_test_port();
         crate::sync::ensure_test_task_running();
+        // SAFETY: Unit test runs in a valid task context.
         let ctx = unsafe { TaskContext::assume() };
-        #[expect(static_mut_refs, reason = "Test owns exclusive static mutex storage")]
-        let m = unsafe { Mutex::new_static(&ctx, 5_u32, &mut STATIC_MTX_CTRL) }
-            .expect("static mutex created");
+        // SAFETY: Unit test owns exclusive access to STATIC_MTX_CTRL.
+        let ctrl = unsafe { &mut *STATIC_MTX_CTRL.0.get() };
+        let m = Mutex::new_static(&ctx, 5_u32, ctrl).expect("static mutex created");
         assert_eq!(*m.try_lock(&ctx).expect("lock"), 5);
     }
 }

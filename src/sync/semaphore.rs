@@ -201,19 +201,21 @@ impl CountingSemaphore {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "Unit tests exercise TaskContext::assume, ISR methods, and static constructors"
-)]
 mod tests {
     use super::*;
     use crate::port::reset_test_port;
 
-    static mut STATIC_BIN_CTRL: StaticQueue = StaticQueue::new();
+    struct TestStatic<T>(core::cell::UnsafeCell<T>);
+    // SAFETY: Unit test owns exclusive access to static semaphore buffer.
+    unsafe impl<T> Sync for TestStatic<T> {}
+
+    static STATIC_BIN_CTRL: TestStatic<StaticQueue> =
+        TestStatic(core::cell::UnsafeCell::new(StaticQueue::new()));
 
     #[test]
     fn binary_and_counting_semaphores_work() {
         reset_test_port();
+        // SAFETY: Unit test runs in a valid task context.
         let ctx = unsafe { TaskContext::assume() };
 
         let bin = BinarySemaphore::new(&ctx).expect("binary sem");
@@ -224,16 +226,14 @@ mod tests {
         assert!(bin.try_take(&ctx));
         assert!(!bin.try_take(&ctx));
 
+        // SAFETY: Valid semaphore handle in ISR test path.
         let (given, _) = unsafe { bin.give_from_isr() };
         assert!(given);
         assert!(bin.try_take(&ctx));
 
-        #[expect(
-            static_mut_refs,
-            reason = "Test owns exclusive static semaphore storage"
-        )]
-        let sbin = unsafe { BinarySemaphore::new_static(&ctx, &mut STATIC_BIN_CTRL) }
-            .expect("static binary sem");
+        // SAFETY: Unit test owns exclusive access to STATIC_BIN_CTRL.
+        let ctrl = unsafe { &mut *STATIC_BIN_CTRL.0.get() };
+        let sbin = BinarySemaphore::new_static(&ctx, ctrl).expect("static binary sem");
         assert!(sbin.give(&ctx));
         assert!(sbin.try_take(&ctx));
 
@@ -244,6 +244,7 @@ mod tests {
         assert!(cnt.try_take(&ctx));
         assert!(!cnt.try_take(&ctx));
         assert!(cnt.give(&ctx));
+        // SAFETY: Valid counting semaphore handle in ISR test path.
         let (g2, _) = unsafe { cnt.give_from_isr() };
         assert!(g2);
         assert!(!cnt.give(&ctx));

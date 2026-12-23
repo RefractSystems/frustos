@@ -7,9 +7,9 @@ use core::ffi::{c_char, c_void};
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use frustos::ffi::{vTaskEnterCritical, vTaskExitCritical};
-use frustos::sync::{start_scheduler, TaskContext, TaskHandle};
-use frustos::types::{StackType, StaticTask, TickType};
+use freertos_rs::ffi::{vTaskEnterCritical, vTaskExitCritical};
+use freertos_rs::sync::{start_scheduler, TaskContext, TaskHandle};
+use freertos_rs::types::{StackType, StaticTask, TickType};
 
 unsafe extern "C" {
     fn board_init();

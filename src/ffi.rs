@@ -2442,13 +2442,6 @@ pub extern "C" fn xStreamBufferIsFull(x_stream_buffer: StreamBufferHandle) -> Ba
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::undocumented_unsafe_blocks,
-    clippy::let_underscore_untyped,
-    clippy::too_many_lines,
-    clippy::items_after_statements,
-    reason = "FFI unit tests exercise raw C-ABI pointers and ignore unused return values"
-)]
 mod tests {
     use super::*;
     use core::ffi::CStr;
@@ -2458,24 +2451,22 @@ mod tests {
 
     unsafe extern "C" fn test_timer_cb(_t: TimerHandle) {}
     unsafe extern "C" fn test_pended_cb(_p1: *mut c_void, _p2: u32) {}
+    unsafe extern "C" fn dummy_task(_: *mut c_void) {}
 
     #[test]
     fn ffi_tier1_scheduler_queue_timer_event_group_apis() {
         crate::port::reset_test_port();
 
-        // Critical section from ISR
         let mask = vPortSetInterruptMaskFromISR();
         vPortClearInterruptMaskFromISR(mask);
 
-        // SuspendAll / ResumeAll + tick query
         let sched_st = xTaskGetSchedulerState();
         assert!(sched_st == 1 || sched_st == 2);
         vTaskSuspendAll();
         assert_eq!(xTaskResumeAll(), PD_FALSE);
-        let _ = xTaskGetTickCountFromISR();
-        let _ = uxTaskGetNumberOfTasks();
+        let _: TickType = xTaskGetTickCountFromISR();
+        let _: UBaseType = uxTaskGetNumberOfTasks();
 
-        // Counting semaphore & queue peek/reset/delete
         let sem = xQueueCreateCountingSemaphore(3, 1);
         assert!(!sem.0.is_null());
         assert_eq!(uxQueueMessagesWaitingFromISR(sem), 1);
@@ -2486,21 +2477,24 @@ mod tests {
         assert_eq!(xQueueIsQueueEmptyFromISR(sem), PD_TRUE);
         vQueueDelete(sem);
 
+        // SAFETY: Valid queue dimensions in FFI unit test.
         let q = unsafe { xQueueGenericCreate(2, 4, 0) };
         let val: u32 = 0xCAFE_BABE;
         assert_eq!(
+            // SAFETY: Valid queue and aligned u32 source pointer.
             unsafe { xQueueGenericSend(q, (&raw const val).cast::<c_void>(), 0, 0) },
             PD_TRUE
         );
         let mut peeked: u32 = 0;
         assert_eq!(
+            // SAFETY: Valid queue and aligned u32 destination pointer.
             unsafe { xQueuePeekFromISR(q, (&raw mut peeked).cast::<c_void>()) },
             PD_TRUE
         );
         assert_eq!(peeked, 0xCAFE_BABE);
         vQueueDelete(q);
 
-        // Timers & pended function call
+        // SAFETY: Valid C string name and timer callback.
         let t = unsafe {
             xTimerCreate(
                 c"tmr1".as_ptr(),
@@ -2517,23 +2511,30 @@ mod tests {
         vTimerSetReloadMode(t, 0);
         assert_eq!(xTimerGetReloadMode(t), PD_FALSE);
         vTimerSetTimerID(t, 0x4321usize as *mut c_void);
+        // SAFETY: Valid timer handle.
         assert_eq!(unsafe { pvTimerGetTimerID(t) } as usize, 0x4321);
         assert_eq!(
+            // SAFETY: Valid timer handle returning NUL-terminated name.
             unsafe { CStr::from_ptr(pcTimerGetName(t)) }.to_bytes(),
             b"tmr1"
         );
         let mut woken = PD_FALSE;
+        // SAFETY: Valid timer handle and woken out-pointer.
         assert_eq!(unsafe { xTimerStartFromISR(t, &raw mut woken) }, PD_TRUE);
         assert_eq!(xTimerIsTimerActive(t), PD_TRUE);
         assert!(xTimerGetExpiryTime(t) >= 15);
         assert_eq!(
+            // SAFETY: Valid timer handle and woken out-pointer.
             unsafe { xTimerChangePeriodFromISR(t, 25, &raw mut woken) },
             PD_TRUE
         );
         assert_eq!(xTimerGetPeriod(t), 25);
+        // SAFETY: Valid timer handle and woken out-pointer.
         assert_eq!(unsafe { xTimerResetFromISR(t, &raw mut woken) }, PD_TRUE);
+        // SAFETY: Valid timer handle and woken out-pointer.
         assert_eq!(unsafe { xTimerStopFromISR(t, &raw mut woken) }, PD_TRUE);
         assert_eq!(
+            // SAFETY: Valid callback and woken out-pointer.
             unsafe {
                 xTimerPendFunctionCallFromISR(Some(test_pended_cb), null_mut(), 7, &raw mut woken)
             },
@@ -2543,12 +2544,12 @@ mod tests {
             xTimerPendFunctionCall(Some(test_pended_cb), null_mut(), 8, 0),
             PD_TRUE
         );
-        let _ = xTimerGetTimerDaemonTaskHandle();
+        let _: TaskHandle = xTimerGetTimerDaemonTaskHandle();
 
-        // EventGroup ISR APIs & delete
         let eg = xEventGroupCreate();
         assert!(!eg.0.is_null());
         assert_eq!(
+            // SAFETY: Valid event group handle and woken out-pointer.
             unsafe { xEventGroupSetBitsFromISR(eg, 0x0A, &raw mut woken) },
             PD_TRUE
         );
@@ -2556,10 +2557,15 @@ mod tests {
         assert_eq!(xEventGroupClearBitsFromISR(eg, 0x02), PD_TRUE);
         assert_eq!(xEventGroupGetBitsFromISR(eg), 0x08);
         vEventGroupDelete(eg);
+    }
 
-        // Heap stats & heap_5 region validation
+    #[test]
+    fn ffi_tier1_heap_static_and_task_paths() {
+        crate::port::reset_test_port();
+
         let _min_free = xPortGetMinimumEverFreeHeapSize();
         let mut stats = HeapStats::default();
+        // SAFETY: Valid HeapStats out-pointer.
         unsafe { vPortGetHeapStats(&raw mut stats) };
         assert!(stats.available_heap_space_in_bytes > 0);
         let mut r0 = [0u8; 64];
@@ -2573,21 +2579,24 @@ mod tests {
                 x_size_in_bytes: 0,
             },
         ];
+        // SAFETY: Null-terminated HeapRegion array.
         unsafe { vPortDefineHeapRegions(regions.as_ptr()) };
 
-        // Task, static queue/mutex/timer, recursive mutex, malloc/free FFI paths
         let mem = pvPortMalloc(32);
         assert!(!mem.is_null());
         assert!(xPortGetFreeHeapSize() > 0);
+        // SAFETY: Pointer returned by pvPortMalloc.
         unsafe { vPortFree(mem) };
 
         let mut static_sem = StaticQueue::new();
+        // SAFETY: Valid StaticQueue storage.
         let sc = unsafe { xQueueCreateCountingSemaphoreStatic(2, 1, &raw mut static_sem) };
         assert!(!sc.0.is_null());
         assert_eq!(uxQueueMessagesWaiting(sc), 1);
         vQueueDelete(sc);
 
         let mut static_mtx = StaticQueue::new();
+        // SAFETY: Valid StaticQueue storage.
         let rm = unsafe { xQueueCreateMutexStatic(4, &raw mut static_mtx) };
         assert!(!rm.0.is_null());
         assert!(xQueueGetMutexHolder(rm).0.is_null());
@@ -2595,6 +2604,7 @@ mod tests {
         vQueueDelete(rm);
 
         let mut static_tmr = StaticTimer { _opaque: [0; 6] };
+        // SAFETY: Valid C string, callback, and StaticTimer storage.
         let st = unsafe {
             xTimerCreateStatic(
                 c"stmr".as_ptr(),
@@ -2607,11 +2617,12 @@ mod tests {
         };
         assert!(!st.0.is_null());
         assert_eq!(xTimerChangePeriod(st, 30, 0), PD_TRUE);
+        // SAFETY: Valid static timer handle.
         assert_eq!(unsafe { xTimerDelete(st, 0) }, PD_TRUE);
 
-        unsafe extern "C" fn dummy_task(_: *mut c_void) {}
         let mut h = TaskHandle(null_mut());
         assert_eq!(
+            // SAFETY: Valid task entry, name, and handle out-pointer.
             unsafe {
                 xTaskCreate(
                     Some(dummy_task),
@@ -2630,18 +2641,24 @@ mod tests {
         vTaskPrioritySet(h, 2);
         assert_eq!(uxTaskPriorityGet(h), 2);
         assert_eq!(
+            // SAFETY: Valid task handle returning NUL-terminated name.
             unsafe { CStr::from_ptr(pcTaskGetName(h)) }.to_bytes(),
             b"ffi_t"
         );
+        // SAFETY: Valid task handle.
         unsafe { vTaskSuspend(h) };
-        assert_eq!(eTaskGetState(h), 3); // eSuspended
-        let _ = xTaskResumeFromISR(h);
+        assert_eq!(eTaskGetState(h), 3);
+        let _: BaseType = xTaskResumeFromISR(h);
         assert_eq!(xTaskAbortDelay(h), PD_FALSE);
+        // SAFETY: Valid task handle.
         unsafe { vTaskDelete(h) };
-        assert_eq!(eTaskGetState(h), 4); // eDeleted
-        let _ = xTaskGetCurrentTaskHandle();
+        assert_eq!(eTaskGetState(h), 4);
+        let _: TaskHandle = xTaskGetCurrentTaskHandle();
+    }
 
-        // Negative / null / invalid handle paths across FFI boundaries
+    #[test]
+    fn ffi_tier1_null_handle_guards() {
+        crate::port::reset_test_port();
         let null_q = QueueHandle(null_mut());
         let null_t = TaskHandle(null_mut());
         let null_tmr = TimerHandle(null_mut());
@@ -2650,17 +2667,21 @@ mod tests {
         assert_eq!(eTaskGetState(null_t), 4);
         assert_eq!(xTaskAbortDelay(null_t), PD_FALSE);
         assert_eq!(xTaskResumeFromISR(null_t), PD_FALSE);
+        // SAFETY: Null queue handle guard test.
         assert_eq!(unsafe { xQueuePeek(null_q, null_mut(), 0) }, PD_FALSE);
+        // SAFETY: Null queue handle guard test.
         assert_eq!(unsafe { xQueuePeekFromISR(null_q, null_mut()) }, PD_FALSE);
         assert_eq!(xQueueGenericReset(null_q, PD_FALSE), PD_FALSE);
         vQueueDelete(null_q);
         assert_eq!(uxQueueMessagesWaiting(null_q), 0);
         assert_eq!(uxQueueSpacesAvailable(null_q), 0);
         assert_eq!(
+            // SAFETY: Null static queue buffer guard test.
             unsafe { xQueueCreateCountingSemaphoreStatic(1, 0, null_mut()) }.0,
             null_mut()
         );
         assert_eq!(
+            // SAFETY: Null static mutex buffer guard test.
             unsafe { xQueueCreateMutexStatic(1, null_mut()) }.0,
             null_mut()
         );
@@ -2674,41 +2695,50 @@ mod tests {
         assert_eq!(xTimerGetReloadMode(null_tmr), PD_FALSE);
         assert_eq!(xTimerGetExpiryTime(null_tmr), 0);
         assert_eq!(
+            // SAFETY: Null timer handle guard test returning static empty C string.
             unsafe { CStr::from_ptr(pcTimerGetName(null_tmr)) }.to_bytes(),
             b""
         );
         vTimerSetTimerID(null_tmr, null_mut());
         assert_eq!(xTimerPendFunctionCall(None, null_mut(), 0, 0), PD_FALSE);
         assert_eq!(
+            // SAFETY: Null callback guard test.
             unsafe { xTimerPendFunctionCallFromISR(None, null_mut(), 0, null_mut()) },
             PD_FALSE
         );
         assert_eq!(xEventGroupGetBitsFromISR(null_eg), 0);
         assert_eq!(
+            // SAFETY: Null event group handle guard test.
             unsafe { xEventGroupSetBitsFromISR(null_eg, 1, null_mut()) },
             PD_FALSE
         );
         assert_eq!(xEventGroupClearBitsFromISR(null_eg, 1), PD_FALSE);
         vEventGroupDelete(null_eg);
+        // SAFETY: Zero-size stream buffer guard test.
         assert!(unsafe { xStreamBufferGenericCreate(0, 1, PD_FALSE) }
             .0
             .is_null());
+        // SAFETY: Null static stream buffer guard test.
         assert!(unsafe {
             xStreamBufferGenericCreateStatic(8, 1, PD_FALSE, null_mut(), null_mut())
         }
         .0
         .is_null());
         vStreamBufferDelete(null_sb);
+        // SAFETY: Null stream buffer handle guard test.
         assert_eq!(unsafe { xStreamBufferSend(null_sb, null_mut(), 0, 0) }, 0);
         assert_eq!(
+            // SAFETY: Null stream buffer handle guard test.
             unsafe { xStreamBufferSendFromISR(null_sb, null_mut(), 0, null_mut()) },
             0
         );
         assert_eq!(
+            // SAFETY: Null stream buffer handle guard test.
             unsafe { xStreamBufferReceive(null_sb, null_mut(), 0, 0) },
             0
         );
         assert_eq!(
+            // SAFETY: Null stream buffer handle guard test.
             unsafe { xStreamBufferReceiveFromISR(null_sb, null_mut(), 0, null_mut()) },
             0
         );
@@ -2718,91 +2748,108 @@ mod tests {
         assert_eq!(xStreamBufferSetTriggerLevel(null_sb, 1), PD_FALSE);
         assert_eq!(xStreamBufferIsEmpty(null_sb), PD_TRUE);
         assert_eq!(xStreamBufferIsFull(null_sb), PD_FALSE);
+        // SAFETY: Null pointer free is a no-op.
         unsafe { vPortFree(null_mut()) };
+        // SAFETY: Null heap regions pointer guard test.
         unsafe { vPortDefineHeapRegions(null_mut()) };
+    }
 
-        // Blocking/yield/retry paths driven deterministically via TestPort::set_on_yield
-        crate::sync::ensure_test_task_running();
-        crate::port::set_on_yield(Some(|| {
-            let _ = unsafe { xTaskIncrementTick() };
-            let _ = unsafe { xTaskIncrementTick() };
-            with_kernel(|k| {
-                let _ = k.select_next_task();
-            });
-        }));
-        unsafe { vTaskDelay(2) };
-        let mut wake_tick = unsafe { xTaskGetTickCount() };
-        crate::port::set_on_yield(Some(|| {
-            let _ = unsafe { xTaskIncrementTick() };
-            let _ = unsafe { xTaskIncrementTick() };
-            with_kernel(|k| {
-                let _ = k.select_next_task();
-            });
-        }));
-        unsafe { vTaskDelayUntil(&raw mut wake_tick, 2) };
-
-        // Blocking queue receive woken by ISR send via on_yield
-        let bq = unsafe { xQueueGenericCreate(1, 4, 0) };
+    #[test]
+    fn ffi_tier1_blocking_yield_paths() {
         static YIELD_Q_RAW: core::sync::atomic::AtomicUsize =
             core::sync::atomic::AtomicUsize::new(0);
+        static YIELD_EG_RAW: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        static YIELD_SB_RAW: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        crate::port::reset_test_port();
+        crate::sync::ensure_test_task_running();
+        crate::port::set_on_yield(Some(|| {
+            // SAFETY: ISR tick increment in test yield hook.
+            let _: BaseType = unsafe { xTaskIncrementTick() };
+            // SAFETY: ISR tick increment in test yield hook.
+            let _: BaseType = unsafe { xTaskIncrementTick() };
+            with_kernel(|k| {
+                let _: Option<crate::kernel::GenHandle> = k.select_next_task();
+            });
+        }));
+        // SAFETY: Valid task context for vTaskDelay.
+        unsafe { vTaskDelay(2) };
+        // SAFETY: Valid task context for xTaskGetTickCount.
+        let mut wake_tick = unsafe { xTaskGetTickCount() };
+        crate::port::set_on_yield(Some(|| {
+            // SAFETY: ISR tick increment in test yield hook.
+            let _: BaseType = unsafe { xTaskIncrementTick() };
+            // SAFETY: ISR tick increment in test yield hook.
+            let _: BaseType = unsafe { xTaskIncrementTick() };
+            with_kernel(|k| {
+                let _: Option<crate::kernel::GenHandle> = k.select_next_task();
+            });
+        }));
+        // SAFETY: Valid task context and wake_tick pointer.
+        unsafe { vTaskDelayUntil(&raw mut wake_tick, 2) };
+
+        // SAFETY: Valid queue dimensions.
+        let bq = unsafe { xQueueGenericCreate(1, 4, 0) };
         YIELD_Q_RAW.store(bq.0 as usize, core::sync::atomic::Ordering::Release);
         crate::port::set_on_yield(Some(|| {
             let qh =
                 QueueHandle(YIELD_Q_RAW.load(core::sync::atomic::Ordering::Acquire) as *mut c_void);
             let v: u32 = 0x1234_5678;
             let mut woken = PD_FALSE;
-            let _ = unsafe {
+            // SAFETY: Valid queue handle and item pointer in ISR yield hook.
+            let _: BaseType = unsafe {
                 xQueueGenericSendFromISR(qh, (&raw const v).cast::<c_void>(), &raw mut woken, 0)
             };
             with_kernel(|k| {
-                let _ = k.select_next_task();
+                let _: Option<crate::kernel::GenHandle> = k.select_next_task();
             });
         }));
         let mut rx_val: u32 = 0;
         assert_eq!(
+            // SAFETY: Valid queue handle and rx_val pointer.
             unsafe { xQueueReceive(bq, (&raw mut rx_val).cast::<c_void>(), 5) },
             PD_TRUE
         );
         assert_eq!(rx_val, 0x1234_5678);
         vQueueDelete(bq);
 
-        // Blocking event group wait woken by ISR set_bits via on_yield
         let beg = xEventGroupCreate();
-        static YIELD_EG_RAW: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
         YIELD_EG_RAW.store(beg.0 as usize, core::sync::atomic::Ordering::Release);
         crate::port::set_on_yield(Some(|| {
             let egh = EventGroupHandle(
                 YIELD_EG_RAW.load(core::sync::atomic::Ordering::Acquire) as *mut c_void
             );
             let mut woken = PD_FALSE;
-            let _ = unsafe { xEventGroupSetBitsFromISR(egh, 0x04, &raw mut woken) };
+            // SAFETY: Valid event group handle in ISR yield hook.
+            let _: BaseType = unsafe { xEventGroupSetBitsFromISR(egh, 0x04, &raw mut woken) };
             with_kernel(|k| {
-                let _ = k.select_next_task();
+                let _: Option<crate::kernel::GenHandle> = k.select_next_task();
             });
         }));
+        // SAFETY: Valid event group handle.
         let got_bits = unsafe { xEventGroupWaitBits(beg, 0x04, PD_TRUE, PD_TRUE, 5) };
         assert_eq!(got_bits, 0x04);
         vEventGroupDelete(beg);
 
-        // Blocking stream buffer receive woken by ISR send via on_yield
+        // SAFETY: Valid stream buffer dimensions.
         let bsb = unsafe { xStreamBufferGenericCreate(16, 1, PD_FALSE) };
-        static YIELD_SB_RAW: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
         YIELD_SB_RAW.store(bsb.0 as usize, core::sync::atomic::Ordering::Release);
         crate::port::set_on_yield(Some(|| {
             let sbh = StreamBufferHandle(
                 YIELD_SB_RAW.load(core::sync::atomic::Ordering::Acquire) as *mut c_void
             );
             let mut woken = PD_FALSE;
-            let _ = unsafe {
+            // SAFETY: Valid stream buffer handle and slice pointer in ISR yield hook.
+            let _: usize = unsafe {
                 xStreamBufferSendFromISR(sbh, b"xy".as_ptr().cast::<c_void>(), 2, &raw mut woken)
             };
             with_kernel(|k| {
-                let _ = k.select_next_task();
+                let _: Option<crate::kernel::GenHandle> = k.select_next_task();
             });
         }));
         let mut sbuf = [0u8; 4];
+        // SAFETY: Valid stream buffer handle and output buffer.
         let sread = unsafe { xStreamBufferReceive(bsb, sbuf.as_mut_ptr().cast::<c_void>(), 4, 5) };
         assert_eq!(sread, 2);
         assert_eq!(&sbuf[..2], b"xy");

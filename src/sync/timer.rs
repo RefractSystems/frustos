@@ -148,32 +148,31 @@ impl Timer {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::undocumented_unsafe_blocks,
-    clippy::multiple_unsafe_ops_per_block,
-    reason = "Unit tests exercise TaskContext::assume and timer FFI constructors"
-)]
 mod tests {
     use super::*;
     use crate::port::reset_test_port;
 
+    struct TestStatic<T>(core::cell::UnsafeCell<T>);
+    // SAFETY: Unit tests run sequentially per static buffer and only take mutable access once.
+    unsafe impl<T> Sync for TestStatic<T> {}
+
     unsafe extern "C" fn dummy_cb(_t: TimerHandle) {}
 
-    static mut STATIC_TMR_CTRL: FfiStaticTimer = FfiStaticTimer::new();
+    static STATIC_TMR_CTRL: TestStatic<FfiStaticTimer> =
+        TestStatic(core::cell::UnsafeCell::new(FfiStaticTimer::new()));
 
     #[test]
-    #[expect(
-        static_mut_refs,
-        reason = "Test owns exclusive static timer buffer for new_static"
-    )]
     fn timer_lifecycle_works() {
         reset_test_port();
+        // SAFETY: Unit test runs in a valid task context after reset_test_port.
         let ctx = unsafe { TaskContext::assume() };
         assert!(
+            // SAFETY: Valid task context and non-null callback.
             unsafe { Timer::new(&ctx, b"bad", 0, false, core::ptr::null_mut(), dummy_cb) }
                 .is_none()
         );
 
+        // SAFETY: Valid task context, non-zero period, and dummy callback.
         let t = unsafe { Timer::new(&ctx, b"tmr", 10, true, 0x1234usize as *mut c_void, dummy_cb) }
             .expect("timer created");
         let _raw = t.raw_handle();
@@ -183,6 +182,9 @@ mod tests {
         assert!(t.stop(&ctx, 0));
         assert!(t.delete(&ctx, 0));
 
+        // SAFETY: Unit test owns exclusive access to STATIC_TMR_CTRL.
+        let ctrl_empty = unsafe { &mut *STATIC_TMR_CTRL.0.get() };
+        // SAFETY: Valid task context and exclusive static timer buffer.
         let empty_tmr = unsafe {
             Timer::new_static(
                 &ctx,
@@ -191,11 +193,14 @@ mod tests {
                 false,
                 core::ptr::null_mut(),
                 dummy_cb,
-                &mut STATIC_TMR_CTRL,
+                ctrl_empty,
             )
         };
         assert!(empty_tmr.is_none());
 
+        // SAFETY: Unit test owns exclusive access to STATIC_TMR_CTRL.
+        let ctrl = unsafe { &mut *STATIC_TMR_CTRL.0.get() };
+        // SAFETY: Valid task context and exclusive static timer buffer.
         let st = unsafe {
             Timer::new_static(
                 &ctx,
@@ -204,7 +209,7 @@ mod tests {
                 false,
                 core::ptr::null_mut(),
                 dummy_cb,
-                &mut STATIC_TMR_CTRL,
+                ctrl,
             )
         }
         .expect("static timer");

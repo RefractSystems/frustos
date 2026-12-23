@@ -218,11 +218,6 @@ impl<T: Copy> Queue<T> {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::undocumented_unsafe_blocks,
-    clippy::multiple_unsafe_ops_per_block,
-    reason = "Unit tests exercise TaskContext::assume, ISR methods, and static constructors"
-)]
 mod tests {
     use super::*;
     use crate::port::reset_test_port;
@@ -233,12 +228,18 @@ mod tests {
         val: u32,
     }
 
-    static mut STATIC_Q_ITEMS: [u32; 4] = [0; 4];
-    static mut STATIC_Q_CTRL: StaticQueue = StaticQueue::new();
+    struct TestStatic<T>(core::cell::UnsafeCell<T>);
+    // SAFETY: Unit test owns exclusive access to static queue buffers.
+    unsafe impl<T> Sync for TestStatic<T> {}
+
+    static STATIC_Q_ITEMS: TestStatic<[u32; 4]> = TestStatic(core::cell::UnsafeCell::new([0; 4]));
+    static STATIC_Q_CTRL: TestStatic<StaticQueue> =
+        TestStatic(core::cell::UnsafeCell::new(StaticQueue::new()));
 
     #[test]
     fn typed_queue_send_receive_front_and_isr() {
         reset_test_port();
+        // SAFETY: Unit test runs in a valid task context.
         let ctx = unsafe { TaskContext::assume() };
         let q = Queue::<Msg>::new(&ctx, 2).expect("queue created");
         assert_ne!(q.raw_handle().to_raw_u32(), 0);
@@ -252,10 +253,13 @@ mod tests {
         assert_eq!(q.try_receive(&ctx), Some(Msg { id: 1, val: 10 }));
         assert_eq!(q.try_receive(&ctx), None);
 
+        // SAFETY: Valid queue handle in ISR test path.
         let (sent, _woken) = unsafe { q.send_from_isr(&Msg { id: 9, val: 99 }) };
         assert!(sent);
+        // SAFETY: Valid queue handle in ISR test path.
         let (rx, _woken) = unsafe { q.receive_from_isr() };
         assert_eq!(rx, Some(Msg { id: 9, val: 99 }));
+        // SAFETY: Valid queue handle in ISR test path.
         let (empty, _) = unsafe { q.receive_from_isr() };
         assert_eq!(empty, None);
     }
@@ -263,16 +267,20 @@ mod tests {
     #[test]
     fn static_queue_creation_and_zero_capacity_rejected() {
         reset_test_port();
+        // SAFETY: Unit test runs in a valid task context.
         let ctx = unsafe { TaskContext::assume() };
         assert!(Queue::<u32>::new(&ctx, 0).is_none());
 
-        #[expect(static_mut_refs, reason = "Test owns exclusive static queue storage")]
-        let empty_q = unsafe { Queue::<u32>::new_static(&ctx, &mut [], &mut STATIC_Q_CTRL) };
+        // SAFETY: Unit test owns exclusive access to STATIC_Q_CTRL.
+        let ctrl_empty = unsafe { &mut *STATIC_Q_CTRL.0.get() };
+        let empty_q = Queue::<u32>::new_static(&ctx, &mut [], ctrl_empty);
         assert!(empty_q.is_none());
 
-        #[expect(static_mut_refs, reason = "Test owns exclusive static queue storage")]
-        let q = unsafe { Queue::new_static(&ctx, &mut STATIC_Q_ITEMS, &mut STATIC_Q_CTRL) }
-            .expect("static queue created");
+        // SAFETY: Unit test owns exclusive access to STATIC_Q_ITEMS.
+        let items = unsafe { &mut *STATIC_Q_ITEMS.0.get() };
+        // SAFETY: Unit test owns exclusive access to STATIC_Q_CTRL.
+        let ctrl = unsafe { &mut *STATIC_Q_CTRL.0.get() };
+        let q = Queue::new_static(&ctx, items, ctrl).expect("static queue created");
         assert!(q.try_send(&ctx, &77));
         assert_eq!(q.try_receive(&ctx), Some(77));
     }

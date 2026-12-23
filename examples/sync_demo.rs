@@ -6,8 +6,8 @@ use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_void};
 use core::mem::MaybeUninit;
 
-use frustos::sync::{start_scheduler, BinarySemaphore, Mutex, TaskContext, TaskHandle};
-use frustos::types::PORT_MAX_DELAY;
+use freertos_rs::sync::{start_scheduler, BinarySemaphore, Mutex, TaskContext, TaskHandle};
+use freertos_rs::types::PORT_MAX_DELAY;
 
 unsafe extern "C" {
     fn board_init();

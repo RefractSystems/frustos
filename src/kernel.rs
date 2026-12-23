@@ -3032,17 +3032,7 @@ mod tests {
         assert!(!kernel.check_stack_bounds(slot, 0x2000_0FF0));
     }
 
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        clippy::let_underscore_untyped,
-        clippy::let_underscore_must_use,
-        reason = "Comprehensive multi-task kernel state machine scenario test"
-    )]
-    fn tier1_scheduler_task_queue_recursive_mutex_timer_and_event_group() {
-        let mut k = KernelState::new();
-        assert_eq!(k.scheduler_state(), 1);
-
+    fn tier1_setup_tasks_and_mutex(k: &mut KernelState) -> GenHandle {
         let low = k.create_task(b"low", 1, 0, 0, 0, 0).expect("low");
         let high = k.create_task(b"high", 3, 0, 0, 0, 0).expect("high");
         assert_eq!(k.num_tasks(), 2);
@@ -3074,7 +3064,7 @@ mod tests {
         assert!(!k.advance_tick());
         assert!(!k.advance_tick());
         assert_eq!(k.select_next_task(), Some(high));
-        let _ = k.resume_all();
+        assert!(!k.resume_all());
         assert_eq!(k.scheduler_state(), 2);
 
         // Recursive mutex: nested acquire + contention + priority inheritance + release
@@ -3082,7 +3072,6 @@ mod tests {
             .create_queue_with_kind(1, 0, QueueKind::RecursiveMutex)
             .expect("rmtx");
         assert_eq!(k.mutex_holder(rmtx), Ok(None));
-        // Switch to low, acquire recursively twice
         k.delay_current(10).expect("delay high");
         assert_eq!(k.current_handle(), Some(low));
         assert_eq!(k.take_recursive_mutex(rmtx, 0), Ok(QueueOutcome::Completed));
@@ -3116,14 +3105,13 @@ mod tests {
         assert_eq!(call.param2, 99);
         assert!(k.pop_pended_call().is_none());
 
-        // Event group get/delete
+        // Event group get/delete & stack guard info
         let eg = k.create_event_group().expect("eg");
         assert_eq!(k.event_group_set_bits(eg, 0x55), Ok(0x55));
         assert_eq!(k.event_group_get_bits(eg), Ok(0x55));
         k.delete_event_group(eg).expect("del eg");
         assert_eq!(k.event_group_get_bits(eg), Err(KernelError::StaleHandle));
 
-        // Stack guard info & bounds checks
         let t_guarded = k
             .create_task(b"grd", 1, 0, 0, 0x2000_2000, 128)
             .expect("grd");
@@ -3131,8 +3119,10 @@ mod tests {
         assert_eq!(k.task_heap_offset(Some(t_guarded)), Some(7));
         assert!(k.check_stack_bounds(t_guarded.slot(), 0x2000_2180));
         k.delete_task(Some(t_guarded)).expect("del guarded");
+        low
+    }
 
-        // Stream buffer kernel error/ISR/reset paths
+    fn tier1_stream_buffer_paths(k: &mut KernelState) {
         assert_eq!(
             k.create_stream_buffer(0, 1, false),
             Err(KernelError::InvalidQueueConfig)
@@ -3169,15 +3159,9 @@ mod tests {
             k.stream_buffer_bytes_available(sb),
             Err(KernelError::StaleHandle)
         );
+    }
 
-        // Multi-task blocking & wakeup coverage: Queue, Mutex, EventGroup, Notify, Timer, StreamBuffer
-        let t1 = k.create_task(b"t1", 2, 0, 0, 0, 0).expect("t1");
-        let t2 = k.create_task(b"t2", 1, 0, 0, 0, 0).expect("t2");
-        let _ = k.set_task_priority(Some(low), 1);
-        let _ = k.select_next_task();
-        assert_eq!(k.current_handle(), Some(t1));
-
-        // 1. Queue full -> t1 blocks on send, t2 receives & wakes t1
+    fn tier1_blocking_queue_and_mutex(k: &mut KernelState, t1: GenHandle, t2: GenHandle) {
         let q = k.create_queue(1, 4).expect("q");
         assert_eq!(
             k.queue_send(q, &[1, 2, 3, 4], 0, false),
@@ -3199,7 +3183,6 @@ mod tests {
         assert_eq!(rx_q, [1, 2, 3, 4]);
         assert_eq!(k.select_next_task(), Some(t1));
 
-        // 2. RecursiveMutex contention & priority inheritance
         let rm = k
             .create_queue_with_kind(1, 0, QueueKind::RecursiveMutex)
             .expect("rm");
@@ -3207,25 +3190,24 @@ mod tests {
             k.queue_send(q, &[9, 9, 9, 9], 0, false),
             Ok(QueueOutcome::Completed)
         );
-        // t1 blocks on empty q2 so t2 can take rm
         let q2 = k.create_queue(1, 4).expect("q2");
         assert_eq!(k.queue_receive(q2, &mut rx_q, 5), Ok(QueueOutcome::Blocked));
         assert_eq!(k.current_handle(), Some(t2));
         assert_eq!(k.take_recursive_mutex(rm, 0), Ok(QueueOutcome::Completed));
-        // Wake t1 via q2
         assert_eq!(
             k.queue_send(q2, &[1, 1, 1, 1], 0, false),
             Ok(QueueOutcome::Completed)
         );
         assert_eq!(k.select_next_task(), Some(t1));
         assert_eq!(k.take_recursive_mutex(rm, 5), Ok(QueueOutcome::Blocked));
-        assert_eq!(k.task_priority(Some(t2)), Ok(2)); // Inherited t1's priority
+        assert_eq!(k.task_priority(Some(t2)), Ok(2));
         assert!(!k.give_recursive_mutex(rm).expect("give rm"));
-        assert_eq!(k.task_priority(Some(t2)), Ok(1)); // Restored base priority
+        assert_eq!(k.task_priority(Some(t2)), Ok(1));
         assert_eq!(k.current_handle(), Some(t1));
         assert!(!k.give_recursive_mutex(rm).expect("t1 give rm"));
+    }
 
-        // 3. Timer pop_due_timer one-shot & auto-reload
+    fn tier1_timers_notify_event_and_stream(k: &mut KernelState, t1: GenHandle) {
         let tmr_one = k.create_timer(2, false, 11, 0x1000).expect("tmr_one");
         let tmr_auto = k.create_timer(2, true, 22, 0x2000).expect("tmr_auto");
         k.set_timer_name(tmr_one, b"one");
@@ -3238,8 +3220,8 @@ mod tests {
         k.set_timer_id(tmr_one, 33).expect("set id");
         assert_eq!(k.timer_id(tmr_one), Some(33));
         assert!(k.timer_expiry_time(tmr_one).is_some());
-        let _ = k.advance_tick();
-        let _ = k.advance_tick();
+        let _: bool = k.advance_tick();
+        let _: bool = k.advance_tick();
         assert_eq!(k.pop_due_timer(), Some((tmr_one, 0x1000)));
         assert!(!k.is_timer_active(tmr_one));
         assert_eq!(k.pop_due_timer(), Some((tmr_auto, 0x2000)));
@@ -3248,7 +3230,6 @@ mod tests {
         k.delete_timer(tmr_one).expect("del one");
         k.delete_timer(tmr_auto).expect("del auto");
 
-        // 4. Task notifications (all actions + wait/take blocking)
         assert!(k.notify_task(t1, 0x0F, 1, None).expect("eSetBits").0);
         assert!(k.notify_task(t1, 0, 2, None).expect("eIncrement").0);
         assert!(
@@ -3274,13 +3255,12 @@ mod tests {
             Ok(NotifyTakeOutcome::Done(1))
         );
 
-        // 5. EventGroup blocking wait woken by set_bits
         let eg2 = k.create_event_group().expect("eg2");
         assert_eq!(
             k.event_group_wait_bits(eg2, 0b11, true, true, 5, false),
             Ok(EventWaitOutcome::Blocked)
         );
-        assert_eq!(k.event_group_set_bits(eg2, 0b11), Ok(0)); // cleared on exit by waiter
+        assert_eq!(k.event_group_set_bits(eg2, 0b11), Ok(0));
         assert_eq!(k.select_next_task(), Some(t1));
         assert_eq!(
             k.event_group_wait_bits(eg2, 0b11, true, true, 0, true),
@@ -3288,30 +3268,27 @@ mod tests {
         );
         k.delete_event_group(eg2).expect("del eg2");
 
-        // 6. StreamBuffer timeout & delete_task clear stale wait_recv / wait_send
         let sb2 = k.create_stream_buffer(4, 1, false).expect("sb2");
         let mut sbuf = [0u8; 4];
         assert_eq!(
             k.stream_buffer_receive(sb2, &mut sbuf, 2),
             Ok(StreamOutcome::Blocked)
         );
-        let _ = k.advance_tick();
-        let _ = k.advance_tick();
+        let _: bool = k.advance_tick();
+        let _: bool = k.advance_tick();
         assert_eq!(k.select_next_task(), Some(t1));
-        // Timed out -> wait_recv cleared; subsequent send must not touch running t1.
         assert_eq!(
             k.stream_buffer_send(sb2, b"ok", 0),
             Ok(StreamOutcome::Completed(2))
         );
-        assert_eq!(k.task_state_code(t1), 0); // still Running
+        assert_eq!(k.task_state_code(t1), 0);
 
-        // Fill sb2, block a third task on send, then delete it -> wait_send cleared.
         assert_eq!(
             k.stream_buffer_send(sb2, b"12", 0),
             Ok(StreamOutcome::Completed(2))
         );
         let t3 = k.create_task(b"t3", 3, 0, 0, 0, 0).expect("t3");
-        let _ = k.select_next_task();
+        assert_eq!(k.select_next_task(), Some(t3));
         assert_eq!(
             k.stream_buffer_send(sb2, b"x", 10),
             Ok(StreamOutcome::Blocked)
@@ -3321,7 +3298,24 @@ mod tests {
             k.stream_buffer_receive(sb2, &mut sbuf, 0),
             Ok(StreamOutcome::Completed(4))
         );
-        assert_eq!(k.task_state_code(t3), 4); // eDeleted
+        assert_eq!(k.task_state_code(t3), 4);
         k.delete_stream_buffer(sb2).expect("del sb2");
+    }
+
+    #[test]
+    fn tier1_scheduler_task_queue_recursive_mutex_timer_and_event_group() {
+        let mut k = KernelState::new();
+        assert_eq!(k.scheduler_state(), 1);
+        let low = tier1_setup_tasks_and_mutex(&mut k);
+        tier1_stream_buffer_paths(&mut k);
+
+        let t1 = k.create_task(b"t1", 2, 0, 0, 0, 0).expect("t1");
+        let t2 = k.create_task(b"t2", 1, 0, 0, 0, 0).expect("t2");
+        let _: bool = k.set_task_priority(Some(low), 1).expect("lower low prio");
+        assert_eq!(k.select_next_task(), Some(t1));
+        assert_eq!(k.current_handle(), Some(t1));
+
+        tier1_blocking_queue_and_mutex(&mut k, t1, t2);
+        tier1_timers_notify_event_and_stream(&mut k, t1);
     }
 }

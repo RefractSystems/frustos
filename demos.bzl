@@ -1089,3 +1089,61 @@ def freertos_rs_extra_elfs():
                 -o $@
         """,
     )
+
+    _guest_obj(
+        "stm32g474_aba_guest_o",
+        "arm",
+        "tests/stm32g474_aba_guest.c",
+        ["include/FreeRTOS.h", "include/task.h", "include/timers.h"],
+    )
+
+    native.genrule(
+        name = "freertos_c_stm32g474_aba_elf",
+        srcs = [
+            ":stm32g474_aba_guest_o",
+            ":queue_demo_nrf52840_stubs.o",
+            ":freertos_c_timers_nrf52840_a",
+            "tests/stm32g474.ld",
+        ],
+        outs = ["freertos_c_stm32g474_aba.elf"],
+        cmd = """
+            set -euo pipefail
+            TMPD=$$(mktemp -d)
+            trap 'rm -rf "$$TMPD"' EXIT
+            cat > "$$TMPD/crit_shim.c" << 'EOF'
+extern void vPortEnterCritical(void);
+extern void vPortExitCritical(void);
+void vTaskEnterCritical(void) { vPortEnterCritical(); }
+void vTaskExitCritical(void) { vPortExitCritical(); }
+EOF
+            clang """ + _ARM_CFLAGS + """ -Os -g -ffreestanding -ffunction-sections -fdata-sections -nostdlib \
+                -c "$$TMPD/crit_shim.c" -o "$$TMPD/crit_shim.o"
+            clang """ + _ARM_CFLAGS + """ -Os -g -ffreestanding -nostdlib \
+                -fuse-ld=lld -T$(location tests/stm32g474.ld) \
+                -Wl,--gc-sections \
+                $(location :stm32g474_aba_guest_o) \
+                $(location :queue_demo_nrf52840_stubs.o) \
+                "$$TMPD/crit_shim.o" \
+                $(location :freertos_c_timers_nrf52840_a) \
+                -o $@
+        """,
+    )
+
+    native.genrule(
+        name = "freertos_rs_stm32g474_aba_elf",
+        srcs = [
+            ":stm32g474_aba_guest_o",
+            ":freertos_rs_thumbv7em",
+            "tests/stm32g474.ld",
+        ],
+        outs = ["freertos_rs_stm32g474_aba.elf"],
+        cmd = """
+            set -euo pipefail
+            clang """ + _ARM_CFLAGS + """ -Os -g -ffreestanding -nostdlib \
+                -fuse-ld=lld -T$(location tests/stm32g474.ld) \
+                -Wl,--gc-sections \
+                $(location :stm32g474_aba_guest_o) \
+                $(location :freertos_rs_thumbv7em) \
+                -o $@
+        """,
+    )

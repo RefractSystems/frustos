@@ -45,13 +45,8 @@ pub fn systick_reload_value(cpu_hz: u32, tick_hz: u32) -> Option<u32> {
 }
 
 const fn addr_low32(addr: usize) -> u32 {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Target MCU addresses are 32-bit; host tests pass 32-bit synthetic addresses"
-    )]
-    {
-        addr as u32
-    }
+    let [b0, b1, b2, b3, ..] = addr.to_le_bytes();
+    u32::from_le_bytes([b0, b1, b2, b3])
 }
 
 /// Builds the 16-word ARM Cortex-M0+ Thumb-1 initial exception frame

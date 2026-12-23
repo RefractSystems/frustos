@@ -400,24 +400,27 @@ pub fn start_scheduler(_ctx: TaskContext) -> ! {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::undocumented_unsafe_blocks,
-    clippy::multiple_unsafe_ops_per_block,
-    reason = "Unit tests exercise TaskContext::assume and unsafe TaskHandle::delete"
-)]
 mod tests {
     use super::*;
     use crate::port::{reset_test_port, set_inside_interrupt, test_port_snapshot};
 
     extern "C" fn dummy_entry(_arg: *mut c_void) {}
 
-    static mut TEST_STACK: [StackType; 128] = [0; 128];
-    static mut TEST_TCB: StaticTask = StaticTask::new();
-    static mut DUMMY_TCB: StaticTask = StaticTask::new();
+    struct TestStatic<T>(core::cell::UnsafeCell<T>);
+    // SAFETY: Unit test owns exclusive access to static task storage.
+    unsafe impl<T> Sync for TestStatic<T> {}
+
+    static TEST_STACK: TestStatic<[StackType; 128]> =
+        TestStatic(core::cell::UnsafeCell::new([0; 128]));
+    static TEST_TCB: TestStatic<StaticTask> =
+        TestStatic(core::cell::UnsafeCell::new(StaticTask::new()));
+    static DUMMY_TCB: TestStatic<StaticTask> =
+        TestStatic(core::cell::UnsafeCell::new(StaticTask::new()));
 
     #[test]
     fn task_context_and_handle_lifecycle() {
         reset_test_port();
+        // SAFETY: Unit test runs in a valid task context.
         let ctx = unsafe { TaskContext::assume() };
         assert!(ctx.current().is_none() || ctx.current().is_some());
 
@@ -435,12 +438,14 @@ mod tests {
         assert!(test_port_snapshot().yield_count >= 1);
         let _ticks = ctx.tick_count();
 
+        // SAFETY: Task handle `h` is owned by this test and no longer needed.
         unsafe { h.delete(&ctx) };
     }
 
     #[test]
     fn spawn_rejects_invalid_params_and_supports_static() {
         reset_test_port();
+        // SAFETY: Unit test runs in a valid task context.
         let ctx = unsafe { TaskContext::assume() };
 
         assert_eq!(
@@ -459,26 +464,21 @@ mod tests {
             Some(TaskCreateError::InvalidPriority)
         );
 
-        #[expect(static_mut_refs, reason = "Test owns exclusive static task storage")]
-        let h = unsafe {
-            TaskHandle::spawn_static(
-                &ctx,
-                b"static_t",
-                &mut TEST_STACK,
-                &mut TEST_TCB,
-                2,
-                dummy_entry,
-            )
-        }
-        .expect("static spawn ok");
+        // SAFETY: Unit test owns exclusive access to TEST_STACK.
+        let stack = unsafe { &mut *TEST_STACK.0.get() };
+        // SAFETY: Unit test owns exclusive access to TEST_TCB.
+        let tcb = unsafe { &mut *TEST_TCB.0.get() };
+        let h = TaskHandle::spawn_static(&ctx, b"static_t", stack, tcb, 2, dummy_entry)
+            .expect("static spawn ok");
         ctx.delay(0);
         let mut wake = ctx.tick_count();
         ctx.delay_until(&mut wake, 0);
+        // SAFETY: Task handle `h` is owned by this test and no longer needed.
         unsafe { h.delete(&ctx) };
 
         let empty_stack: &mut [StackType] = &mut [];
-        #[expect(static_mut_refs, reason = "Test owns exclusive static task storage")]
-        let tcb_ref = unsafe { &mut DUMMY_TCB };
+        // SAFETY: Unit test owns exclusive access to DUMMY_TCB.
+        let tcb_ref = unsafe { &mut *DUMMY_TCB.0.get() };
         assert_eq!(
             TaskHandle::spawn_static(&ctx, b"empty", empty_stack, tcb_ref, 1, dummy_entry).err(),
             Some(TaskCreateError::InvalidStackSize)
@@ -490,6 +490,7 @@ mod tests {
     fn task_context_rejects_isr_call() {
         reset_test_port();
         set_inside_interrupt(true);
+        // SAFETY: Intentionally testing ISR guard panic on TaskContext::assume.
         let ctx = unsafe { TaskContext::assume() };
         assert_eq!(ctx.tick_count(), 0);
     }

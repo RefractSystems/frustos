@@ -435,23 +435,25 @@ impl MessageBufferReceiver<'_> {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::undocumented_unsafe_blocks,
-    clippy::multiple_unsafe_ops_per_block,
-    reason = "Unit tests exercise TaskContext::assume, ISR methods, and static constructors"
-)]
 mod tests {
     use super::*;
     use crate::port::reset_test_port;
 
-    static mut STATIC_SB_BUF: [u8; 32] = [0; 32];
-    static mut STATIC_SB_CTRL: StaticStreamBuffer = StaticStreamBuffer::new();
-    static mut STATIC_MB_BUF: [u8; 32] = [0; 32];
-    static mut STATIC_MB_CTRL: StaticStreamBuffer = StaticStreamBuffer::new();
+    struct TestStatic<T>(core::cell::UnsafeCell<T>);
+    // SAFETY: Unit test owns exclusive access to static stream buffer storage.
+    unsafe impl<T> Sync for TestStatic<T> {}
+
+    static STATIC_SB_BUF: TestStatic<[u8; 32]> = TestStatic(core::cell::UnsafeCell::new([0; 32]));
+    static STATIC_SB_CTRL: TestStatic<StaticStreamBuffer> =
+        TestStatic(core::cell::UnsafeCell::new(StaticStreamBuffer::new()));
+    static STATIC_MB_BUF: TestStatic<[u8; 32]> = TestStatic(core::cell::UnsafeCell::new([0; 32]));
+    static STATIC_MB_CTRL: TestStatic<StaticStreamBuffer> =
+        TestStatic(core::cell::UnsafeCell::new(StaticStreamBuffer::new()));
 
     #[test]
     fn stream_buffer_split_send_receive_and_isr() {
         reset_test_port();
+        // SAFETY: Unit test runs in a valid task context.
         let ctx = unsafe { TaskContext::assume() };
         let mut sb = StreamBuffer::new(&ctx, 16, 2).expect("stream buffer");
         assert!(sb.is_empty());
@@ -467,9 +469,11 @@ mod tests {
             assert_eq!(rx.try_receive(&ctx, &mut out), 3);
             assert_eq!(&out, b"abc");
 
+            // SAFETY: Valid stream buffer handle in ISR test path.
             let (n_tx, _) = unsafe { tx.send_from_isr(b"!") };
             assert_eq!(n_tx, 1);
             let mut out2 = [0u8; 4];
+            // SAFETY: Valid stream buffer handle in ISR test path.
             let (n_rx, _) = unsafe { rx.receive_from_isr(&mut out2) };
             assert_eq!(n_rx, 3);
             assert_eq!(&out2[..3], b"de!");
@@ -478,19 +482,18 @@ mod tests {
         assert_eq!(sb.bytes_available(), 0);
         assert!(sb.reset(&ctx));
 
-        #[expect(
-            static_mut_refs,
-            reason = "Test owns exclusive static stream buffer storage"
-        )]
-        let ssb =
-            unsafe { StreamBuffer::new_static(&ctx, &mut STATIC_SB_BUF, 1, &mut STATIC_SB_CTRL) }
-                .expect("static stream buffer");
+        // SAFETY: Unit test owns exclusive access to STATIC_SB_BUF.
+        let buf = unsafe { &mut *STATIC_SB_BUF.0.get() };
+        // SAFETY: Unit test owns exclusive access to STATIC_SB_CTRL.
+        let ctrl = unsafe { &mut *STATIC_SB_CTRL.0.get() };
+        let ssb = StreamBuffer::new_static(&ctx, buf, 1, ctrl).expect("static stream buffer");
         assert_eq!(ssb.spaces_available(), 32);
     }
 
     #[test]
     fn message_buffer_split_preserves_boundaries() {
         reset_test_port();
+        // SAFETY: Unit test runs in a valid task context.
         let ctx = unsafe { TaskContext::assume() };
         let mut mb = MessageBuffer::new(&ctx, 32).expect("message buffer");
         assert!(mb.is_empty());
@@ -507,13 +510,11 @@ mod tests {
             assert_eq!(rx.try_receive(&ctx, &mut out), None);
         }
 
-        #[expect(
-            static_mut_refs,
-            reason = "Test owns exclusive static message buffer storage"
-        )]
-        let smb =
-            unsafe { MessageBuffer::new_static(&ctx, &mut STATIC_MB_BUF, &mut STATIC_MB_CTRL) }
-                .expect("static message buffer");
+        // SAFETY: Unit test owns exclusive access to STATIC_MB_BUF.
+        let buf = unsafe { &mut *STATIC_MB_BUF.0.get() };
+        // SAFETY: Unit test owns exclusive access to STATIC_MB_CTRL.
+        let ctrl = unsafe { &mut *STATIC_MB_CTRL.0.get() };
+        let smb = MessageBuffer::new_static(&ctx, buf, ctrl).expect("static message buffer");
         assert_eq!(smb.spaces_available(), 32);
     }
 }
