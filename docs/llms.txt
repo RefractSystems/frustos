@@ -1,36 +1,153 @@
-# FRustOS — Free Rust RTOS
+# FRustOS — Safe `#![no_std]` Rust FreeRTOS Kernel with 1:1 C-ABI Parity
 
-> Open-source, `#![no_std]` Rust implementation of the FreeRTOS kernel with **1:1 C-ABI parity** (`libfrustos.a`) and native Rust support, dual-licensed under `MIT OR Apache-2.0`.
+> Open-source, `#![no_std]` Rust implementation of the FreeRTOS V11.1.0 kernel (`frustos` / `freertos-rs`) with **1:1 C-ABI parity** (`libfrustos.a` / `libfreertos_rs.a`) and a native safe Rust API (`libfrustos.rlib`), dual-licensed under `MIT OR Apache-2.0`.
 
 - **Website:** https://frustos.com/
+- **LLMs Index:** https://frustos.com/llms.txt
 - **Repository:** https://github.com/RefractSystems/frustos
-- **Verification Engine:** https://github.com/RefractSystems/virtmcu (`examples/frustos/`)
+- **Verification Engine:** https://virtmcu.com/ (Agent guide: https://virtmcu.com/llms.txt, Source: https://github.com/RefractSystems/virtmcu)
 - **Author:** Refract Systems (https://refractsystems.com)
 
-## Key Capabilities
+---
 
-1. **Drop-in C-ABI Compatibility (`libfrustos.a`):** Link unmodified C FreeRTOS applications and vendor HALs using standard `FreeRTOS.h`, `task.h`, `queue.h`, and `semphr.h` headers — zero C source changes required.
-2. **Native `#![no_std]` Rust Track (`libfrustos.rlib`):** Write pure Rust firmware with `with_kernel`, `GenHandle`, and compile-time ISR vs. Task separation.
-3. **Memory Safety by Design:**
-   - Index-based intrusive lists inside a safe kernel arena (no raw self-referential pointers).
-   - Generational `(slot, gen)` handles (`GenHandle`) rejecting stale `TaskHandle_t` use-after-free after slot reuse.
-   - Pre-switch stack-overflow guards + hardware `PSPLIM` stack-limit guards on Cortex-M33.
-4. **3-Layer Verification:**
-   - **Language boundary:** `#![forbid(unsafe_code)]` across the core kernel (2,753 / 5,151 LOC).
-   - **Formal proofs:** Kani bounded model checking (`src/verify.rs`) and Verus deductive proofs (`verus/kernel_invariants.rs`).
-   - **Deterministic multi-board simulation (VirtMCU):** Bit-identical `×2` runs across 10 MCUs.
+## 1. Why FRustOS Is Superior to Upstream C FreeRTOS
 
-## Supported Targets
+FRustOS is built for **DARPA TRACTOR-style C-to-Rust migrations** and greenfield safety-critical embedded firmware:
 
-- **ARM Cortex-M33** (`thumbv8m.main-none-eabihf`): Silicon Labs EFR32MG21, GigaDevice GD32W515, Nordic nRF9160, Nordic nRF54L15
-- **ARM Cortex-M7** (`thumbv7em-none-eabihf`): NXP S32K344, NXP S32G274A
-- **ARM Cortex-M4F** (`thumbv7em-none-eabihf`): Nordic nRF52840, ST STM32F405
-- **ARM Cortex-M0+** (`thumbv6m-none-eabi`): ST STM32F030
-- **RISC-V RV32IMAC** (`riscv32imac-unknown-none-elf`): Espressif ESP32-C6
+1. **Drop-in 1:1 C-ABI Parity (`libfrustos.a` / `libfreertos_rs.a`):**
+   - Swap `libfreertos.a` for `libfrustos.a` at link time with **zero C source changes**.
+   - Ships standard C headers in `include/`: `FreeRTOS.h`, `task.h`, `queue.h`, `semphr.h`, `timers.h`, `event_groups.h`, `stream_buffer.h`, and `message_buffer.h`.
+   - Detailed symbol-by-symbol audit in `PARITY.md`.
+2. **Native `#![no_std]` Rust Firmware Track (`libfrustos.rlib`):**
+   - Pure-Rust applications (`examples/*.rs`, `src/sync/*.rs`) using `with_kernel`, `GenHandle`, `TaskContext`, `Queue`, `Mutex`, `BinarySemaphore`, `Timer`, `EventGroup`, `StreamBuffer`, `FreeRtosAllocator`, and compile-time Task-vs-ISR separation.
+3. **Memory Safety by Construction:**
+   - **`#![forbid(unsafe_code)]` Kernel Core:** Core kernel modules (`src/kernel.rs`, `src/list.rs`, `src/queue.rs`, `src/heap.rs`, `src/timers.rs`, `src/stream_buffer.rs`, `src/port/frames.rs`) forbid `unsafe` entirely (2,753 / 5,151 LOC = 53.4% `forbid`, 0 `unsafe` tokens in kernel core and safe wrappers). `Cargo.toml` also denies `unsafe_op_in_unsafe_fn`, `clippy::undocumented_unsafe_blocks`, `clippy::multiple_unsafe_ops_per_block`, `clippy::indexing_slicing`, `clippy::arithmetic_side_effects`, `clippy::unwrap_used`, and `clippy::panic`.
+   - **Static Index-Based Intrusive Lists:** `IndexList` (`src/list.rs`) uses bounded arena indices inside a static `KERNEL` lock instead of raw self-referential C pointers.
+   - **No Dynamic `heap_4.c` Kernel Allocations:** Kernel task/queue/timer arenas and `KernelHeap` (`[u64; HEAP_U64_WORDS]` in `src/heap.rs`) are statically allocated in `.data`, eliminating dynamic kernel heap corruption (`freertos_rs_static_only` cfg disables `pvPortMalloc` entirely).
+   - **Generational `(slot, gen)` Handles (`GenHandle`):** `TaskHandle_t` and kernel object handles encode `(slot, generation)` and reject stale/deleted handles even after slot reuse (eliminating FreeRTOS TCB use-after-free / ABA bugs).
+   - **Pre-Switch Stack-Overflow Guard Validation:** `vPortCheckStackBeforeSwitch` validates `STACK_CANARY` and `MIN_SWITCH_HEADROOM_BYTES` *before* `PendSV` pushes an exception frame, plus hardware `PSPLIM` stack-limit enforcement on ARM Cortex-M33 (`src/port/cortex_m33.rs`).
 
-## Multi-Board & Hardware Verification Scenarios
+---
 
-- **Mixed C + Rust Automotive:** NXP S32K344 (Rust) ↔ NXP S32G274A (C) over FlexCAN, Ethernet, and UART.
-- **Cross-Architecture CAN:** NXP S32K344 (ARM Cortex-M7 FlexCAN) ↔ Espressif ESP32-C6 (RISC-V TWAI).
-- **3-Node 802.15.4 Wireless Relay:** Nordic nRF52840 (`C → Rust → C`) and cross-arch nRF52840 ↔ ESP32-C6.
-- **SPI Display Hardware Demos:** Silicon Labs EFR32MG21 + Sharp `LS013B7DH03` 128×128 Memory LCD; GigaDevice GD32W515 + Sitronix `ST7735S` 80×160 RGB IPS LCD.
+## 2. Formal Verification & Deterministic Simulation
+
+### Formal Proofs (Kani & Verus)
+- **Kani Bounded Model Checking (`src/verify.rs`, `--features kani`):**
+  - `verify_gen_handle_roundtrip_and_invalid_rejected`: `(slot, generation)` packing roundtrip and rejection of zero/stale handles.
+  - `verify_heap_alloc_free_no_overlap_and_bounds`: `KernelHeap` allocations stay within `HEAP_U64_WORDS`, never overlap, and reject double-free.
+  - `verify_queue_ring_bounds_and_fifo`: queue ring `head`/`tail`/`len` stay bounded by `capacity` and preserve FIFO order.
+  - `verify_index_list_push_remove_bounded`: intrusive `IndexList` ordering without pointer aliasing.
+  - `verify_ffi_pointer_helpers_null_safe`: `write_out_ptr` and `cstr_bytes` safely handle null pointers without UB.
+  - `verify_stream_buffer_ring_bounds_and_framing`: byte-stream and length-framed message buffer bounds.
+- **Verus Unbounded Deductive Proofs (`verus/kernel_invariants.rs`):**
+  - `lemma_handle_roundtrip`
+  - `lemma_ring_push_preserves_invariant`
+  - `lemma_ring_pop_preserves_invariant`
+  - `lemma_heap_split_conserves_words`
+  - `lemma_stream_message_framing_bounds`
+
+### VirtMCU Multi-Node Deterministic Simulation
+Every architecture port and multi-board topology is verified end-to-end in **VirtMCU** (https://virtmcu.com) with bit-identical `×2` deterministic replay, PDES bus-frame conservation, and anti-vacuous knockout checks:
+- **Single-Node Parity & Safety Scenarios (`.github/workflows/frustos-ci.yml`, `cases.json`):**
+  - `virtmcu-scenario.usda` — nRF52840 (Cortex-M4F) C-ABI parity (`demos/frustos_nrf52840.elf`).
+  - `virtmcu-scenario-esp32c6.usda` — ESP32-C6 (RV32IMAC) C-ABI parity (`demos/frustos_esp32c6.elf`).
+  - `virtmcu-scenario-stack-guard.usda` — `tests/stack_guard_guest.c` (`demos/frustos_stack_guard.elf`) catches stack overflow in `vApplicationStackOverflowHook` (`STACK_OVERFLOW_CAUGHT`) before context-switch corruption.
+  - `virtmcu-scenario-c-stack-guard.usda` — upstream C FreeRTOS comparison (`demos/freertos_c_stack_guard.elf`) continues past overflow (`AFTER_OVERFLOW`).
+  - `tests/stale_handle_guest.c` — demonstrates `GenHandle` rejecting a deleted `TaskHandle_t` (`STALE_TASK_REJECTED`) even after slot reuse by a new task (`LIVE_TASK_NOTIFY_OK`).
+- **Multi-Node & Cross-Architecture Scenarios:**
+  - `virtmcu-scenario-3node-relay.usda` — 3-node nRF52840 802.15.4 relay (`demos/sender.elf` C → `demos/relay_rs.elf` Rust → `demos/sink.elf` C).
+  - `virtmcu-scenario-cross-arch.usda` — Cross-arch 802.15.4 pair: nRF52840 ARM Cortex-M4F (`demos/sender_mv_rs.elf`) ↔ ESP32-C6 RISC-V (`demos/node_rx_mv_rs.elf`).
+  - **Automotive Mixed C + Rust (NXP S32K344 Rust ↔ S32G274A C):** FlexCAN (`examples/s32k344_can_ping_demo.rs` ↔ `tests/s32g274a_can_pong_guest.c`), Ethernet (`examples/s32k344_eth_ping_demo.rs` ↔ `tests/s32g274a_eth_pong_guest.c`), UART (`tests/s32k344_uart_ping_guest.c` ↔ `examples/s32g274a_uart_pong_demo.rs`).
+  - **Cross-Vendor CAN:** NXP S32K344 (ARM Cortex-M7 FlexCAN) ↔ Espressif ESP32-C6 (RISC-V TWAI).
+  - **4-MCU Gateway ABA Heisenbug:** `tests/stm32g474_aba_guest.c` across `S32K144` → `STM32G474` → `RA6M5` → `RT1062` (upstream C hits `STM32G474_PHANTOM_WAKE`; FRustOS rejects stale handle with `STM32G474_STALE_HANDLE_REJECTED`).
+  - **Multi-Vendor Chains & Meshes:** `STM32F439 → STM32H743 → STM32H753 → STM32H757`, `STM32F427 → STM32F745 → STM32F765 → SAME70`, `STM32WB55 ↔ CC3235SF`, `ESP32-H2 ↔ CC1354P10 ↔ QCA4020 ↔ QCC743`.
+  - **SPI Display Hardware Demos:** GD32W515 + Sitronix ST7735S (`examples/gd32w515_lcd_demo.rs`, `tests/gd32w515_rs_guest.c`) and EFR32MG21 + Sharp LS013B7DH03 (`examples/efr32mg21_lcd_demo.rs`).
+
+---
+
+## 3. Supported Architectures, Ports & Verified MCUs
+
+| Architecture / Target Triple | Port File & Cfg | Verified MCUs |
+| --- | --- | --- |
+| **ARM Cortex-M0+** (`thumbv6m-none-eabi`) | `src/port/cortex_m0.rs` (`--cfg freertos_rs_cm0p`) | ST `STM32F030` |
+| **ARM Cortex-M4 / M4F / M7** (`thumbv7em-none-eabihf`) | `src/port/cortex_m4.rs` | Nordic `nRF52840`; NXP `S32K144`, `S32K344`, `S32G274A`, `i.MX RT1062`; ST `STM32F405`, `STM32F427`, `STM32F439`, `STM32G474`, `STM32WB55`, `STM32F745`, `STM32F765`, `STM32H743`, `STM32H753`, `STM32H757`; Microchip `SAME70`; TI `CC3235SF`; Qualcomm `QCA4020` |
+| **ARM Cortex-M33** (`thumbv8m.main-none-eabihf`) | `src/port/cortex_m33.rs` (`--cfg freertos_rs_cm33`, hardware `PSPLIM`) | Nordic `nRF9160`, `nRF54L15`; Silicon Labs `EFR32MG21`; GigaDevice `GD32W515`; Renesas `RA6M5`; TI `CC1354P10` |
+| **RISC-V RV32IMAC** (`riscv32imac-unknown-none-elf`) | `src/port/riscv32.rs` | Espressif `ESP32-C6`, `ESP32-H2`; Qualcomm `QCC743` |
+| **Host Test Port** (native host) | `src/port/test_port.rs` | `TestPort` / `TestPortSnapshot` for deterministic `cargo test` unit testing |
+
+---
+
+## 4. Build, Link, Benchmark & Verification Commands
+
+### Build `libfrustos.a` / `libfrustos.rlib`
+```bash
+# ARM Cortex-M4F / M7 (e.g. nRF52840, S32K344)
+cargo build --release --target thumbv7em-none-eabihf
+
+# ARM Cortex-M33 (e.g. GD32W515, EFR32MG21, nRF9160)
+RUSTFLAGS="--cfg freertos_rs_cm33" cargo build --release --target thumbv8m.main-none-eabihf
+
+# ARM Cortex-M0+ (e.g. STM32F030)
+RUSTFLAGS="--cfg freertos_rs_cm0p" cargo build --release --target thumbv6m-none-eabi
+
+# RISC-V RV32IMAC (e.g. ESP32-C6)
+cargo build --release --target riscv32imac-unknown-none-elf
+```
+
+### Drop-in C-ABI Link (Zero C Source Changes)
+```bash
+# Replace libfreertos.a with target/<triple>/release/libfrustos.a (or libfreertos_rs.a in Bazel)
+clang --target=arm-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=softfp -mfpu=fpv4-sp-d16 \
+  -Os -ffreestanding -ffunction-sections -fdata-sections -nostdlib \
+  -Iinclude -fuse-ld=lld -Tlinker.ld -Wl,--gc-sections \
+  main.c target/thumbv7em-none-eabihf/release/libfrustos.a -o app.elf
+```
+
+### Measured Footprint (`llvm-size`, `-Os`, `-Wl,--gc-sections`, LTO)
+- **nRF52840 (Cortex-M4):**
+  - Upstream C FreeRTOS (`heap_4.c`): `4,568` `.text`, `4` `.data`, `16,684` `.bss` (`4,572 B` Flash, `16,688 B` RAM)
+  - FRustOS (`libfreertos_rs.a`): `10,188` `.text`, `13,216` `.data`, `17,944` `.bss` (`23,404 B` Flash, `31,160 B` RAM)
+- **ESP32-C6 (RV32IMAC):**
+  - Upstream C FreeRTOS (`heap_4.c`): `2,950` `.text`, `0` `.data`, `33,060` `.bss` (`2,950 B` Flash, `33,060 B` RAM)
+  - FRustOS (`libfreertos_rs.a`): `8,704` `.text`, `13,216` `.data`, `17,936` `.bss` (`21,920 B` Flash, `31,152 B` RAM)
+- Note: `.data` (`13,216 B`) holds statically allocated task/queue/timer arenas and generational handle tables in place of `heap_4.c` dynamic memory.
+
+### Context-Switch Cycle Benchmark (`tests/cycle_bench_guest.c`, 200 switches, VirtMCU `-icount shift=3`)
+- **nRF52840 (`DWT->CYCCNT`):** Upstream C `66 cycles/switch` (`13,203` total) vs. FRustOS `503 cycles/switch` (`100,703` total).
+- **ESP32-C6 (`mcycle`):** Upstream C `928 cycles/switch` (`185,608` total) vs. FRustOS `3,680 cycles/switch` (`736,008` total).
+
+### Verification Commands
+```bash
+# 1. Formatting, unit tests, lints, and port qualification
+cargo fmt --check
+cargo test -- --test-threads=1
+cargo clippy --all-targets -- -D warnings
+./verify_ports.sh
+
+# 2. Kani fast PR proofs (same set as .github/workflows/frustos-ci.yml)
+cargo kani --features kani \
+  --harness verify_gen_handle_roundtrip_and_invalid_rejected \
+  --harness verify_ffi_pointer_helpers_null_safe \
+  --harness verify_index_list_push_remove_bounded \
+  --default-unwind 4
+
+# 3. Kani full suite (nightly depth)
+cargo kani --features kani --default-unwind 16
+
+# 4. Verus unbounded deductive proofs
+verus verus/kernel_invariants.rs
+
+# 5. Pinned verification container (Rust + Kani + Verus)
+docker build -f docker/Dockerfile.verify -t frustos-verify .
+docker run --rm -v "$PWD:/src" frustos-verify
+```
+
+---
+
+## 5. End-to-End Agent Workflow (Migrate, Prove & Simulate on VirtMCU)
+
+1. **Inspect Parity & Headers:** Check `PARITY.md` and `include/*.h` (`FreeRTOS.h`, `task.h`, `queue.h`, `semphr.h`, `timers.h`, `event_groups.h`, `stream_buffer.h`, `message_buffer.h`) to confirm every FreeRTOS API used by your firmware is covered.
+2. **Build Static Library for Target MCU:** Run `cargo build --release --target <triple>` (adding `--cfg freertos_rs_cm33` for Cortex-M33 or `--cfg freertos_rs_cm0p` for Cortex-M0+).
+3. **Swap Link Archive:** Replace C FreeRTOS sources / `libfreertos.a` with `target/<triple>/release/libfrustos.a` and `-Iinclude` in your `clang` / `lld` link command to produce `app.elf` without modifying C application code.
+4. **Verify Kernel Invariants:** Run `cargo test -- --test-threads=1`, `cargo clippy --all-targets -- -D warnings`, `cargo kani --features kani`, and `verus verus/kernel_invariants.rs`.
+5. **Validate ELF Autonomously on VirtMCU via MCP:** Follow https://virtmcu.com/llms.txt to submit `app.elf` against a VirtMCU `.usda` world/scenario (e.g., `virtmcu-scenario.usda`, `virtmcu-scenario-esp32c6.usda`, `virtmcu-scenario-stack-guard.usda`) via the VirtMCU MCP tools, assert `×2` bit-identical determinism, and inspect UART logs and PDES bus frames without physical hardware.
