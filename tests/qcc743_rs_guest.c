@@ -6,7 +6,7 @@
 #define PL011_DR (*(volatile uint32_t *)0x09000000u)
 #define QCC743_UART0_WDATA (*(volatile uint32_t *)(0x2000A000u + 0x88u))
 
-#define WIFI_BASE 0x18020000u
+#define WIFI_BASE 0x20010000u
 #define WIFI_CTRL (*(volatile uint32_t *)(WIFI_BASE + 0x00u))
 #define WIFI_RX_CTRL (*(volatile uint32_t *)(WIFI_BASE + 0x0Cu))
 #define WIFI_INT_STATUS (*(volatile uint32_t *)(WIFI_BASE + 0x10u))

@@ -37,11 +37,6 @@ const GPIOA_AFSEL0: u32 = GPIOA_BASE + 0x20;
 const GPIOA_AFSEL1: u32 = GPIOA_BASE + 0x24;
 const GPIOA_BC: u32 = GPIOA_BASE + 0x28;
 
-const GPIOB_BASE: u32 = 0x4002_0400;
-const GPIOB_CTL: u32 = GPIOB_BASE + 0x00;
-const GPIOB_BOP: u32 = GPIOB_BASE + 0x18;
-const GPIOB_BC: u32 = GPIOB_BASE + 0x28;
-
 const SPI0_BASE: u32 = 0x4001_3000;
 const SPI0_CTL0: u32 = SPI0_BASE + 0x00;
 const SPI0_CTL1: u32 = SPI0_BASE + 0x04;
@@ -50,9 +45,9 @@ const SPI0_DATA: u32 = SPI0_BASE + 0x0C;
 
 const PIN_NSS: u32 = 1 << 4; /* PA4 */
 const PIN_DC: u32 = 1 << 6; /* PA6 */
-const PIN_LED: u32 = 1 << 0; /* PB0 */
-const PIN_RES: u32 = 1 << 1; /* PB1 */
-const PIN_BLK: u32 = 1 << 2; /* PB2 */
+const PIN_LED: u32 = 1 << 0; /* PA0 */
+const PIN_RES: u32 = 1 << 1; /* PA1 */
+const PIN_BLK: u32 = 1 << 2; /* PA2 */
 
 /* ST7735S commands (matching assets/parts/sitronix/vendor/display_st7735r.h). */
 const ST7735_RDDID: u8 = 0x04;
@@ -152,9 +147,9 @@ extern "C" fn task_a(_arg: *mut c_void) {
         mmio_write(GPIOA_BOP, PIN_NSS);
 
         if (r & 1) != 0 {
-            mmio_write(GPIOB_BOP, PIN_LED);
+            mmio_write(GPIOA_BOP, PIN_LED);
         } else {
-            mmio_write(GPIOB_BC, PIN_LED);
+            mmio_write(GPIOA_BC, PIN_LED);
         }
 
         // SAFETY: Critical section around UART log line from task context.
@@ -246,21 +241,24 @@ pub extern "C" fn main() -> i32 {
     let gpioa_af1 = (mmio_read(GPIOA_AFSEL1) & !(0xF << 4)) | (7 << 4);
     mmio_write(GPIOA_AFSEL1, gpioa_af1);
     let gpioa_ctl = (mmio_read(GPIOA_CTL)
-        & !((0b11 << 8) | (0b11 << 10) | (0b11 << 12) | (0b11 << 14) | (0b11 << 18)))
+        & !((0b11 << 0)
+            | (0b11 << 2)
+            | (0b11 << 4)
+            | (0b11 << 8)
+            | (0b11 << 10)
+            | (0b11 << 12)
+            | (0b11 << 14)
+            | (0b11 << 18)))
+        | (0b01 << 0)
+        | (0b01 << 2)
+        | (0b01 << 4)
         | (0b01 << 8)
         | (0b10 << 10)
         | (0b01 << 12)
         | (0b10 << 14)
         | (0b10 << 18);
     mmio_write(GPIOA_CTL, gpioa_ctl);
-
-    let gpiob_ctl = (mmio_read(GPIOB_CTL) & !((0b11 << 0) | (0b11 << 2) | (0b11 << 4)))
-        | (0b01 << 0)
-        | (0b01 << 2)
-        | (0b01 << 4);
-    mmio_write(GPIOB_CTL, gpiob_ctl);
-    mmio_write(GPIOB_BOP, PIN_RES | PIN_BLK);
-    mmio_write(GPIOA_BOP, PIN_NSS);
+    mmio_write(GPIOA_BOP, PIN_RES | PIN_BLK | PIN_NSS);
 
     mmio_write(USART0_BAUD, 139); /* 16 MHz / 115200 */
     mmio_write(USART0_CTL0, 0x09); /* UEN | TEN */

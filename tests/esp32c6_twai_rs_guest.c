@@ -7,7 +7,7 @@
 extern void board_init(void);
 extern void board_uart_puts(const char *s);
 
-#define TWAI_BASE 0x6002B000u
+#define TWAI_BASE 0x6000B000u
 #define TWAI_REG_MODE (TWAI_BASE + 0x00u)
 #define TWAI_REG_CMD (TWAI_BASE + 0x04u)
 #define TWAI_REG_STATUS (TWAI_BASE + 0x08u)

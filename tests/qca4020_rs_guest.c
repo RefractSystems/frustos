@@ -10,7 +10,7 @@
 #define QCA_UART0_STATUS (*(volatile uint32_t *)(QCA_UART0_BASE + 0x04u))
 #define QCA_UART0_RX_READY (1u << 1)
 
-#define WLAN_BASE 0x18020000u
+#define WLAN_BASE 0x40020000u
 #define WLAN_CTRL (*(volatile uint32_t *)(WLAN_BASE + 0x00u))
 #define WLAN_TX_DESC (*(volatile uint32_t *)(WLAN_BASE + 0x08u))
 

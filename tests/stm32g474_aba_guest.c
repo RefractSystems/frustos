@@ -80,6 +80,7 @@ static void can_tx_worker(void *arg) {
       TXBUF0[1] = 4u << 16;
       TXBUF0[2] = PAYLOAD_PHANTOM;
       FDCAN_TXBAR = 1u;
+      console_puts("[stm32g474] can_tx_worker woken BEFORE authorization! Injecting phantom CAN-FD frame 0x47344241\n");
       console_puts("STM32G474_PHANTOM_WAKE\n");
     }
     vTaskDelay(10);
@@ -89,7 +90,9 @@ static void can_tx_worker(void *arg) {
 static void retry_timer_cb(TimerHandle_t xTimer) {
   TaskHandle_t target = (TaskHandle_t)pvTimerGetTimerID(xTimer);
   if (target != NULL) {
+    console_puts("[stm32g474] retry_timer_cb: firing xTaskNotifyGive(stale_handle) (target != NULL)\n");
     if (xTaskNotifyGive(target) == pdFALSE) {
+      console_puts("[stm32g474] GenHandle(slot,gen) mismatch -> pdFALSE! Stale wake blocked.\n");
       console_puts("STM32G474_STALE_HANDLE_REJECTED\n");
     }
   }
@@ -99,6 +102,7 @@ static void session_reset(void) {
   TaskHandle_t old = g_session_worker;
   g_session_worker = NULL;
   if (old != NULL) {
+    console_puts("[stm32g474] session_reset: vTaskDelete(old) + xTaskCreate(can_tx_worker)\n");
     vTaskDelete(old);
   }
   (void)xTaskCreate(can_tx_worker, "CANTX", 256, NULL, 3, &g_can_tx_task);

@@ -23,11 +23,6 @@
 #define GPIOA_AFSEL1 (GPIOA_BASE + 0x24u)
 #define GPIOA_BC (GPIOA_BASE + 0x28u)
 
-#define GPIOB_BASE 0x40020400u
-#define GPIOB_CTL (GPIOB_BASE + 0x00u)
-#define GPIOB_BOP (GPIOB_BASE + 0x18u)
-#define GPIOB_BC (GPIOB_BASE + 0x28u)
-
 #define SPI0_BASE 0x40013000u
 #define SPI0_CTL0 (SPI0_BASE + 0x00u)
 #define SPI0_CTL1 (SPI0_BASE + 0x04u)
@@ -36,9 +31,9 @@
 
 #define PIN_NSS (1u << 4) /* PA4 */
 #define PIN_DC (1u << 6)  /* PA6 */
-#define PIN_LED (1u << 0) /* PB0 */
-#define PIN_RES (1u << 1) /* PB1 */
-#define PIN_BLK (1u << 2) /* PB2 */
+#define PIN_LED (1u << 0) /* PA0 */
+#define PIN_RES (1u << 1) /* PA1 */
+#define PIN_BLK (1u << 2) /* PA2 */
 
 /* ST7735S commands (matching assets/parts/sitronix/vendor/display_st7735r.h). */
 #define ST7735_RDDID 0x04u
@@ -136,9 +131,9 @@ static void task_a(void *arg) {
     mmio_write(GPIOA_BOP, PIN_NSS);
     /* Toggle board LED on PB0. */
     if ((r & 1u) != 0u) {
-      mmio_write(GPIOB_BOP, PIN_LED);
+      mmio_write(GPIOA_BOP, PIN_LED);
     } else {
-      mmio_write(GPIOB_BC, PIN_LED);
+      mmio_write(GPIOA_BC, PIN_LED);
     }
     taskENTER_CRITICAL();
     uart_puts("TASK_A ROUND=");
@@ -225,15 +220,10 @@ int main(void) {
   mmio_write(GPIOA_AFSEL0, gpioa_af0);
   uint32_t gpioa_af1 = (mmio_read(GPIOA_AFSEL1) & ~(0xFu << 4)) | (7u << 4);
   mmio_write(GPIOA_AFSEL1, gpioa_af1);
-  uint32_t gpioa_ctl = (mmio_read(GPIOA_CTL) & ~((3u << 8) | (3u << 10) | (3u << 12) | (3u << 14) | (3u << 18)))
-      | (1u << 8) | (2u << 10) | (1u << 12) | (2u << 14) | (2u << 18);
+  uint32_t gpioa_ctl = (mmio_read(GPIOA_CTL) & ~((3u << 0) | (3u << 2) | (3u << 4) | (3u << 8) | (3u << 10) | (3u << 12) | (3u << 14) | (3u << 18)))
+      | (1u << 0) | (1u << 2) | (1u << 4) | (1u << 8) | (2u << 10) | (1u << 12) | (2u << 14) | (2u << 18);
   mmio_write(GPIOA_CTL, gpioa_ctl);
-
-  uint32_t gpiob_ctl = (mmio_read(GPIOB_CTL) & ~((3u << 0) | (3u << 2) | (3u << 4)))
-      | (1u << 0) | (1u << 2) | (1u << 4);
-  mmio_write(GPIOB_CTL, gpiob_ctl);
-  mmio_write(GPIOB_BOP, PIN_RES | PIN_BLK);
-  mmio_write(GPIOA_BOP, PIN_NSS);
+  mmio_write(GPIOA_BOP, PIN_RES | PIN_BLK | PIN_NSS);
 
   mmio_write(USART0_BAUD, 139u); /* 16 MHz / 115200 */
   mmio_write(USART0_CTL0, 0x09u); /* UEN | TEN */

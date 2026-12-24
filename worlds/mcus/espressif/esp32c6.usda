@@ -53,7 +53,7 @@ def "mcu"
             }
             def "twai"
             {
-                string address = "0x6002B000"
+                string address = "0x6000B000"
                 string size = "0x00001000"
                 string type = "esp32c6-twai"
             }
