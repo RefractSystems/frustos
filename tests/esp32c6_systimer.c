@@ -23,6 +23,11 @@ extern void vTaskSwitchContext(void);
 #define INTMTRX_BASE 0x60010000UL
 #define REG_INTMTRX_SYSTIMER_TARGET0_MAP (INTMTRX_BASE + (57UL * 4UL))
 
+#define PLIC_MX_BASE 0x20001000UL
+#define REG_PLIC_MXINT_ENABLE (PLIC_MX_BASE + 0x0000UL)
+#define REG_PLIC_MXINT14_PRI (PLIC_MX_BASE + 0x0048UL)
+#define REG_PLIC_MXINT_THRESH (PLIC_MX_BASE + 0x0090UL)
+
 #define SYSTIMER_CLOCK_HZ 16000000UL
 #define TICK_RATE_HZ 100UL
 
@@ -38,6 +43,10 @@ void board_timer_init(void) {
   uint32_t ticks_per_tick = SYSTIMER_CLOCK_HZ / TICK_RATE_HZ;
 
   mmio_write32(REG_INTMTRX_SYSTIMER_TARGET0_MAP, 14);
+  mmio_write32(REG_PLIC_MXINT_THRESH, 0);
+  mmio_write32(REG_PLIC_MXINT14_PRI, 1);
+  mmio_write32(REG_PLIC_MXINT_ENABLE,
+               mmio_read32(REG_PLIC_MXINT_ENABLE) | (1UL << 14));
   mmio_write32(REG_SYSTIMER_TARGET0_CONF,
                TARGET0_CONF_PERIOD_MODE | (ticks_per_tick & 0x03FFFFFFUL));
   mmio_write32(REG_SYSTIMER_TARGET0_LO, ticks_per_tick);

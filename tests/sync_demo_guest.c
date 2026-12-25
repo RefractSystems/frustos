@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 extern void board_init(void);
+extern void board_timer_init(void);
 extern void board_uart_puts(const char *s);
 
 static SemaphoreHandle_t g_sem = NULL;
@@ -41,6 +42,7 @@ static void low_task(void *arg) {
 
 int main(void) {
   board_init();
+  board_timer_init();
 
   g_sem = xSemaphoreCreateBinary();
   g_mtx = xSemaphoreCreateMutex();
