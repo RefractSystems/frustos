@@ -2,6 +2,9 @@
 
 An open-source, `#![no_std]` Rust implementation of the FreeRTOS kernel with **1:1 C-ABI parity** (`libfreertos_rs.a`) for ARM Cortex-M4 (`thumbv7em-none-eabihf`, e.g. Nordic nRF52840) and RISC-V RV32IMAC (`riscv32imac-unknown-none-elf`, e.g. Espressif ESP32-C6).
 
+> **4-MCU Gateway Stale-Handle ABA Demo (`tests/stm32g474_aba_guest.c`)** — inspect the exact FreeRTOS C vs. FRustOS runs in your browser (no login):
+> [FreeRTOS C (`heap_4.c`)](https://virtmcu.com/advisories/frustos-gateway-aba) · [FRustOS (`libfreertos_rs.a`, 0 C lines changed)](https://virtmcu.com/advisories/frustos-gateway-aba?variant=patched) · [Safety-Claim Matrix (`SAFETY_MATRIX.md`)](SAFETY_MATRIX.md)
+
 ## Why `freertos-rs`?
 
 * **Drop-in C-ABI compatibility**: Link unmodified C FreeRTOS applications and vendor HALs against `libfreertos_rs.a` using standard `FreeRTOS.h`, `task.h`, `queue.h`, and `semphr.h`.
