@@ -73,6 +73,7 @@ static void can_tx_worker(void *arg) {
       TXBUF0[1] = 4u << 16;
       TXBUF0[2] = PAYLOAD_VALID;
       FDCAN_TXBAR = 1u;
+      console_puts("[stm32g474] FDCAN1 -> RA6M5: authorized CAN-FD frame 0x47344644 transmitted\n");
       console_puts("STM32G474_FDCAN_TX_OK\n");
     } else {
       /* Woken prematurely by stale handle ABA reuse before authorization. */
@@ -196,6 +197,7 @@ void Reset_Handler(void) {
 
   usart_init(USART1_BASE);
   usart_init(USART2_BASE);
+  console_puts("[stm32g474] Booting UART -> CAN-FD bridge (ST STM32G474)\n");
   console_puts("STM32G474_BOOT\n");
 
   g_retry_timer = xTimerCreate("RETRY", 3, pdFALSE, NULL, retry_timer_cb);

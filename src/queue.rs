@@ -85,6 +85,49 @@ impl QueueSlot {
             recursive_count: 0,
         }
     }
+
+    /// Pushes one `item_size`-byte item onto the ring buffer (back or front).
+    ///
+    /// Caller must ensure `self.len < self.capacity` and `item.len() == self.item_size`.
+    pub fn push_item(&mut self, item: &[u8], send_to_front: bool) {
+        if self.item_size > 0 {
+            let idx = if send_to_front {
+                self.head = if self.head == 0 {
+                    self.capacity.saturating_sub(1)
+                } else {
+                    self.head.saturating_sub(1)
+                };
+                self.head
+            } else {
+                let pos = self.tail;
+                let next = pos.saturating_add(1);
+                self.tail = if next >= self.capacity { 0 } else { next };
+                pos
+            };
+            let start = idx.saturating_mul(self.item_size);
+            let end = start.saturating_add(self.item_size);
+            if let Some(dst) = self.buffer.get_mut(start..end) {
+                dst.copy_from_slice(item);
+            }
+        }
+        self.len = self.len.saturating_add(1);
+    }
+
+    /// Pops one `item_size`-byte item from the front of the ring buffer into `buf`.
+    ///
+    /// Caller must ensure `self.len > 0` and `buf.len() == self.item_size`.
+    pub fn pop_item(&mut self, buf: &mut [u8]) {
+        if self.item_size > 0 {
+            let start = self.head.saturating_mul(self.item_size);
+            let end = start.saturating_add(self.item_size);
+            if let Some(src) = self.buffer.get(start..end) {
+                buf.copy_from_slice(src);
+            }
+            let next = self.head.saturating_add(1);
+            self.head = if next >= self.capacity { 0 } else { next };
+        }
+        self.len = self.len.saturating_sub(1);
+    }
 }
 
 /// Zero-sized capability token proving execution is in task context (may block).
@@ -246,5 +289,39 @@ impl Drop for MutexGuard<'_> {
             .kernel
             .give_mutex_for_slot(self.handle, self.holder_slot)
             .is_ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_slot_push_pop_wraps_and_preserves_fifo() {
+        let mut q = QueueSlot::empty();
+        q.occupied = true;
+        q.capacity = 3;
+        q.item_size = 1;
+
+        q.push_item(&[0x11], false);
+        q.push_item(&[0x22], false);
+        let mut out = [0u8; 1];
+        q.pop_item(&mut out);
+        assert_eq!(out, [0x11]);
+
+        q.push_item(&[0x33], false);
+        q.push_item(&[0x44], false);
+        assert_eq!(q.len, 3);
+        assert!(q.tail < q.capacity);
+        assert!(q.head < q.capacity);
+
+        q.pop_item(&mut out);
+        assert_eq!(out, [0x22]);
+        q.pop_item(&mut out);
+        assert_eq!(out, [0x33]);
+        q.pop_item(&mut out);
+        assert_eq!(out, [0x44]);
+        assert_eq!(q.len, 0);
+        assert_eq!(q.head, q.tail);
     }
 }

@@ -131,8 +131,19 @@ fn register_task_with_stack(
     stack: &TaskStackSpec,
 ) -> Result<GenHandle, ()> {
     if stack.base != 0 && stack.words != 0 {
+        let base = stack.base as *mut u32;
         // SAFETY: `stack.base` points to the bottom of the task's writable stack buffer.
-        unsafe { core::ptr::write_volatile(stack.base as *mut u32, crate::kernel::STACK_CANARY) };
+        unsafe {
+            core::ptr::write_volatile(base, crate::kernel::STACK_CANARY);
+        }
+        for i in 1..stack.words {
+            // SAFETY: `i < stack.words` stays within the task's allocated stack buffer.
+            let slot = unsafe { base.add(i) };
+            // SAFETY: `slot` is aligned and writable within the task's stack buffer.
+            unsafe {
+                core::ptr::write_volatile(slot, crate::kernel::STACK_FILL_PATTERN);
+            }
+        }
     }
     let aligned_top = stack.top & !0x7;
     let initial_sp = port::init_task_stack(aligned_top, entry_fn, pv_parameters);
@@ -1609,6 +1620,46 @@ pub extern "C" fn uxTaskGetNumberOfTasks() -> UBaseType {
     UBaseType::try_from(KERNEL.lock().num_tasks()).unwrap_or(UBaseType::MAX)
 }
 
+/// Returns the minimum untouched stack space (in `StackType_t` words) above `STACK_CANARY`.
+#[unsafe(no_mangle)]
+pub extern "C" fn uxTaskGetStackHighWaterMark(x_task: TaskHandle) -> UBaseType {
+    let handle = if x_task.0.is_null() {
+        None
+    } else {
+        let Some(h) = task_handle_to_gen(x_task) else {
+            return 0;
+        };
+        Some(h)
+    };
+    let k = KERNEL.lock();
+    let Some((stack_base, stack_words)) = k.task_stack_info(handle) else {
+        return 0;
+    };
+    if stack_words < 2 {
+        return 0;
+    }
+    let base = stack_base as *const u32;
+    // SAFETY: `KERNEL` is held so the task cannot be deleted during the scan; volatile
+    // read avoids creating a shared `&[u32]` slice over a live task's mutable stack.
+    let canary = unsafe { core::ptr::read_volatile(base) };
+    if canary != crate::kernel::STACK_CANARY {
+        return 0;
+    }
+    let mut untouched: usize = 0;
+    for i in 1..stack_words {
+        // SAFETY: `i < stack_words` stays within the live task's allocated stack buffer.
+        let slot = unsafe { base.add(i) };
+        // SAFETY: `KERNEL` is held and `slot` is 4-byte aligned within the stack buffer.
+        let word = unsafe { core::ptr::read_volatile(slot) };
+        if word == crate::kernel::STACK_FILL_PATTERN {
+            untouched = untouched.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    UBaseType::try_from(untouched).unwrap_or(UBaseType::MAX)
+}
+
 /// ISR-safe tick count query.
 #[unsafe(no_mangle)]
 pub extern "C" fn xTaskGetTickCountFromISR() -> TickType {
@@ -2854,5 +2905,51 @@ mod tests {
         assert_eq!(sread, 2);
         assert_eq!(&sbuf[..2], b"xy");
         vStreamBufferDelete(bsb);
+    }
+
+    #[test]
+    fn ux_task_get_stack_high_water_mark_tracks_stack_usage() {
+        let mut stack = [0u32; 32];
+        let base_ptr = stack.as_mut_ptr();
+        let base = base_ptr as usize;
+        let spec = TaskStackSpec {
+            base,
+            top: base + stack.len() * 4,
+            words: stack.len(),
+            heap_offset: None,
+        };
+        let gh = register_task_with_stack(
+            &[b'h', b'w', b'm', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            1,
+            0x1000,
+            0,
+            &spec,
+        )
+        .expect("task created");
+        let h = gen_to_task_handle(gh);
+
+        let hwm_fresh = uxTaskGetStackHighWaterMark(h);
+        assert!(hwm_fresh > 0, "fresh stack must have untouched fill words");
+        assert!(
+            (hwm_fresh as usize) < stack.len(),
+            "initial frame + canary must consume at least one word"
+        );
+
+        // Simulate deeper stack usage by clobbering a word above the canary.
+        // SAFETY: `base_ptr.add(4)` stays within `stack` (len 32).
+        let word4 = unsafe { base_ptr.add(4) };
+        // SAFETY: `word4` is 4-byte aligned and uniquely writable in this test.
+        unsafe { core::ptr::write_volatile(word4, 0x1234_5678) };
+        let hwm_used = uxTaskGetStackHighWaterMark(h);
+        assert_eq!(hwm_used, 3);
+        assert!(hwm_used < hwm_fresh);
+
+        // Corrupting the canary at word 0 must return 0.
+        // SAFETY: `base_ptr` points to word 0 of `stack` and is uniquely writable.
+        unsafe { core::ptr::write_volatile(base_ptr, 0) };
+        assert_eq!(uxTaskGetStackHighWaterMark(h), 0);
+
+        // SAFETY: `h` is a valid task handle created above.
+        unsafe { vTaskDelete(h) };
     }
 }

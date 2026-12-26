@@ -84,6 +84,7 @@ static void relay_task(void *arg) {
     }
   }
 
+  console_puts("[stm32g474] USART1 RX: received authorized frame \"GW:S32K144\" from S32K144\n");
   console_puts("STM32G474_UART_RX_OK\n");
 
   for (;;) {
@@ -91,6 +92,7 @@ static void relay_task(void *arg) {
     TXBUF0[1] = 4u << 16;
     TXBUF0[2] = 0x47344644u; /* "G4FD" */
     FDCAN_TXBAR = 1u;
+    console_puts("[stm32g474] FDCAN1 -> RA6M5: authorized CAN-FD frame 0x47344644 transmitted\n");
     console_puts("STM32G474_FDCAN_TX_OK\n");
     vTaskDelay(1);
   }

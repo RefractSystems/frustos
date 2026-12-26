@@ -70,8 +70,10 @@ static void eth_rx_task(void *arg) {
         volatile uint32_t *words =
             (volatile uint32_t *)(uintptr_t)(RX_BUF0 + i * RX_BUF_BYTES);
         if (words[4] == 0x46364152u && words[5] == 0x47344644u) {
+          console_puts("[rt1062] ENET RX: end-to-end gateway frame verified (S32K144 -> STM32G474 -> RA6M5 -> RT1062)\n");
           console_puts("RT1062_ETH_RX_OK\n");
         } else {
+          console_puts("[rt1062] ENET RX: unexpected Ethernet payload!\n");
           console_puts("RT1062_ETH_RX_BAD\n");
         }
         for (;;) {
@@ -111,6 +113,7 @@ void Reset_Handler(void) {
   __asm volatile("isb");
 
   LPUART1_CTRL = LPUART_CTRL_TE | LPUART_CTRL_RE;
+  console_puts("[rt1062] Booting Ethernet egress sink (NXP i.MX RT1062)\n");
   console_puts("RT1062_FRUSTOS_BOOT\n");
 
   (void)xTaskCreate(eth_rx_task, "rt_eth_rx", 256, NULL, 2, NULL);

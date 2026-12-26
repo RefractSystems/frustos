@@ -70,27 +70,27 @@ mod kani_proofs {
     #[kani::unwind(6)]
     fn verify_queue_ring_bounds_and_fifo() {
         let cap: usize = kani::any();
-        let item_size: usize = kani::any();
-        kani::assume(cap >= 1 && cap <= 4 && item_size >= 1 && item_size <= 4);
+        kani::assume(cap >= 1 && cap <= 4);
 
         let mut q = QueueSlot::empty();
         q.occupied = true;
         q.capacity = cap;
-        q.item_size = item_size;
+        q.item_size = 1;
 
         let count: usize = kani::any();
         kani::assume(count <= cap);
-        for _ in 0..count {
-            let next_tail = (q.tail + 1) % q.capacity;
-            q.tail = next_tail;
-            q.len = q.len.saturating_add(1);
+        let mut expected = [0u8; 4];
+        for i in 0..count {
+            let v: u8 = kani::any();
+            expected[i] = v;
+            q.push_item(&[v], false);
             kani::assert(q.len <= q.capacity, "queue len bounded by capacity");
             kani::assert(q.tail < q.capacity, "tail in bounds");
         }
-        for _ in 0..count {
-            let next_head = (q.head + 1) % q.capacity;
-            q.head = next_head;
-            q.len = q.len.saturating_sub(1);
+        for i in 0..count {
+            let mut out = [0u8; 1];
+            q.pop_item(&mut out);
+            kani::assert(out[0] == expected[i], "FIFO item order preserved");
             kani::assert(q.head < q.capacity, "head in bounds");
         }
         kani::assert(q.len == 0 && q.head == q.tail, "FIFO drained to empty");

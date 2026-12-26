@@ -38,6 +38,7 @@ Status keys:
 | `xTaskGetCurrentTaskHandle` / `xTaskGetSchedulerState` | **P** | Returns current `GenHandle` and `taskSCHEDULER_{SUSPENDED,NOT_STARTED,RUNNING}`. |
 | `uxTaskPriorityGet` / `uxTaskPriorityGetFromISR` / `vTaskPrioritySet` | **H** | Respects priority-inheritance floor when holding a mutex; moves ready list entries. |
 | `eTaskGetState` / `pcTaskGetName` / `uxTaskGetNumberOfTasks` | **P** | Maps `TaskState` to `eTaskState` (`0..=4`) and returns NUL-terminated TCB name. |
+| `uxTaskGetStackHighWaterMark` | **H** | Scans `0xA5A5_A5A5` fill words above `STACK_CANARY`; validates `GenHandle` and returns `0` if canary overwritten. |
 | `xTaskGetTickCountFromISR` / `xTaskAbortDelay` / `xTaskResumeFromISR` | **H** | `GenHandle` validation + immediate ready-list wakeup. |
 | `taskENTER_CRITICAL_FROM_ISR` / `taskEXIT_CRITICAL_FROM_ISR` | **P** | Delegates to `vPortSetInterruptMaskFromISR` / `vPortClearInterruptMaskFromISR`. |
 | `vTaskEndScheduler` / `vTaskList` / `vTaskGetRunTimeStats` | **D** | Deliberately out of scope (legacy x86/DOS or formatting bloat). |

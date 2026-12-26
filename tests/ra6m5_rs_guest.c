@@ -51,11 +51,13 @@ static void relay_task(void *arg) {
   uint32_t rx_id = CANFD_RXF0_ID & 0x7FFu;
   uint32_t rx_data = CANFD_RXF0_DATA;
   if (rx_id != 0x123u || rx_data != 0x47344644u) {
+    console_puts("[ra6m5] CANFD0 RX: unexpected phantom frame! Dropping.\n");
     console_puts("RA6M5_CANFD_RX_BAD\n");
     for (;;) {
       vTaskDelay(100);
     }
   }
+  console_puts("[ra6m5] CANFD0 RX: valid CAN-FD frame 0x47344644 -> forwarding to ETHERC0\n");
   console_puts("RA6M5_CANFD_RX_OK\n");
 
   /* Build 64-byte Ethernet frame in ETHERC0 TX buffer */
@@ -69,6 +71,7 @@ static void relay_task(void *arg) {
     ETHERC0_TX_BUF[i] = 0u;
   }
   ETHERC0_MPR = (64u << 16) | 1u;
+  console_puts("[ra6m5] ETHERC0 -> RT1062: 64-byte Ethernet frame transmitted\n");
   console_puts("RA6M5_ETH_TX_OK\n");
 
   for (;;) {
@@ -104,6 +107,7 @@ void Reset_Handler(void) {
   __asm volatile("isb");
 
   sci0_init();
+  console_puts("[ra6m5] Booting CAN-FD -> Ethernet bridge (Renesas RA6M5)\n");
   console_puts("RA6M5_FRUSTOS_BOOT\n");
 
   (void)xTaskCreate(relay_task, "ra6_relay", 256, NULL, 2, NULL);

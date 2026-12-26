@@ -93,6 +93,7 @@ void vTaskPrioritySet(TaskHandle_t xTask, UBaseType_t uxNewPriority);
 eTaskState eTaskGetState(TaskHandle_t xTask);
 const char *pcTaskGetName(TaskHandle_t xTaskToQuery);
 UBaseType_t uxTaskGetNumberOfTasks(void);
+UBaseType_t uxTaskGetStackHighWaterMark(TaskHandle_t xTask);
 TickType_t xTaskGetTickCountFromISR(void);
 BaseType_t xTaskAbortDelay(TaskHandle_t xTask);
 BaseType_t xTaskResumeFromISR(TaskHandle_t xTaskToResume);

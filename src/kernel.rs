@@ -23,6 +23,25 @@ const MAX_GENERATION: u32 = 0x00FF_FFFF;
 /// Canary word written at the bottom of each task stack for pre-switch overflow detection.
 pub const STACK_CANARY: u32 = 0xDEAD_BEEF;
 
+/// Fill pattern written to untouched task stack words for high-water mark scanning.
+pub const STACK_FILL_PATTERN: u32 = 0xA5A5_A5A5;
+
+/// Counts contiguous untouched [`STACK_FILL_PATTERN`] words above [`STACK_CANARY`].
+///
+/// Returns `0` if the slice has fewer than 2 words or if word 0 no longer holds [`STACK_CANARY`].
+#[must_use]
+pub fn count_stack_high_water_words(words: &[u32]) -> usize {
+    let Some((&canary, body)) = words.split_first() else {
+        return 0;
+    };
+    if canary != STACK_CANARY {
+        return 0;
+    }
+    body.iter()
+        .take_while(|&&w| w == STACK_FILL_PATTERN)
+        .count()
+}
+
 /// Minimum headroom (in bytes) required above `stack_base` before a `PendSV` frame push.
 pub const MIN_SWITCH_HEADROOM_BYTES: usize = 64;
 
@@ -582,6 +601,20 @@ impl KernelState {
         let tcb = self.tasks.get(slot)?;
         let ok = self.check_stack_bounds(slot, tcb.stack_ptr);
         Some((tcb.stack_base, ok))
+    }
+
+    /// Returns `(stack_base, stack_words)` for `handle` (or the current task if `None`).
+    #[must_use]
+    pub fn task_stack_info(&self, handle: Option<GenHandle>) -> Option<(usize, usize)> {
+        let slot = match handle {
+            Some(h) => self.resolve_task(h).ok()?,
+            None => self.current_task?,
+        };
+        let tcb = self.tasks.get(slot)?;
+        if tcb.stack_base == 0 || tcb.stack_words == 0 {
+            return None;
+        }
+        Some((tcb.stack_base, tcb.stack_words))
     }
 
     /// Checks `current_sp` against the task owning `sp_ptr` (i.e. `CURRENT_TCB_SP_PTR`)
@@ -2734,52 +2767,40 @@ impl KernelState {
     }
 
     fn push_queue_item(&mut self, q_slot: usize, item: &[u8], send_to_front: bool) {
-        let Some(q) = self.queues.get_mut(q_slot) else {
-            return;
-        };
-        if q.item_size > 0 {
-            let idx = if send_to_front {
-                q.head = if q.head == 0 {
-                    q.capacity.saturating_sub(1)
-                } else {
-                    q.head.saturating_sub(1)
-                };
-                q.head
-            } else {
-                let pos = q.tail;
-                let next = pos.saturating_add(1);
-                q.tail = if next >= q.capacity { 0 } else { next };
-                pos
-            };
-            let start = idx.saturating_mul(q.item_size);
-            let end = start.saturating_add(q.item_size);
-            if let Some(dst) = q.buffer.get_mut(start..end) {
-                dst.copy_from_slice(item);
-            }
+        if let Some(q) = self.queues.get_mut(q_slot) {
+            q.push_item(item, send_to_front);
         }
-        q.len = q.len.saturating_add(1);
     }
 
     fn pop_queue_item(&mut self, q_slot: usize, buf: &mut [u8]) {
-        let Some(q) = self.queues.get_mut(q_slot) else {
-            return;
-        };
-        if q.item_size > 0 {
-            let start = q.head.saturating_mul(q.item_size);
-            let end = start.saturating_add(q.item_size);
-            if let Some(src) = q.buffer.get(start..end) {
-                buf.copy_from_slice(src);
-            }
-            let next = q.head.saturating_add(1);
-            q.head = if next >= q.capacity { 0 } else { next };
+        if let Some(q) = self.queues.get_mut(q_slot) {
+            q.pop_item(buf);
         }
-        q.len = q.len.saturating_sub(1);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_high_water_mark_scans_untouched_fill_words() {
+        let mut stack = [STACK_FILL_PATTERN; 8];
+        stack[0] = STACK_CANARY;
+        assert_eq!(count_stack_high_water_words(&stack), 7);
+
+        stack[5] = 0x1234_5678;
+        assert_eq!(count_stack_high_water_words(&stack), 4);
+
+        stack[1] = 0xCAFE_BABE;
+        assert_eq!(count_stack_high_water_words(&stack), 0);
+
+        stack[1] = STACK_FILL_PATTERN;
+        stack[0] = 0;
+        assert_eq!(count_stack_high_water_words(&stack), 0);
+        assert_eq!(count_stack_high_water_words(&[]), 0);
+        assert_eq!(count_stack_high_water_words(&[STACK_CANARY]), 0);
+    }
 
     #[test]
     fn stale_handle_rejected_after_delete_and_slot_reuse() {

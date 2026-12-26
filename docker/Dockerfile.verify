@@ -27,4 +27,4 @@ RUN ARCH="$(uname -m)" && \
     rm -f /tmp/verus.zip
 
 WORKDIR /src
-CMD ["bash", "-lc", "cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test && cargo kani --features kani && verus verus/kernel_invariants.rs"]
+CMD ["bash", "-lc", "cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test && cargo kani --features kani && verus --crate-type lib verus/kernel_invariants.rs"]
