@@ -2,6 +2,9 @@
 
 pub mod frames;
 
+#[cfg(all(target_arch = "arm", target_os = "none", not(freertos_rs_cm0p)))]
+mod cortex_m_fpu;
+
 #[cfg(all(
     target_arch = "arm",
     target_os = "none",

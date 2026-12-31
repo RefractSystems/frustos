@@ -6,10 +6,10 @@ OUT_DIR="${1:-build}"
 mkdir -p "${OUT_DIR}"
 
 REQUIRED_ELFS=(
-  "frustos_nrf52840.elf"
-  "frustos_stack_guard.elf"
+  "freertos_rs_nrf52840.elf"
+  "freertos_rs_stack_guard.elf"
   "freertos_c_stack_guard.elf"
-  "frustos_esp32c6.elf"
+  "freertos_rs_esp32c6.elf"
   "sender.elf"
   "relay_rs.elf"
   "sink.elf"

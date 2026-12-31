@@ -1,0 +1,250 @@
+#usda 1.0
+# 4-MCU heterogeneous FRUstOS gateway:
+#   Node 0: nxp/s32k144  (Cortex-M4F, s32k144-lpuart) --[uart]-->
+#   Node 1: st/stm32g474 (Cortex-M4F, st-usart + st-fdcan) --[canfd]-->
+#   Node 2: renesas/ra6m5 (Cortex-M33, ra6m5-canfd + ra6m5-etherc0) --[ethernet]-->
+#   Node 3: nxp/rt1062   (Cortex-M7, nxp-enet)
+def "world"
+{
+    def "nodes"
+    {
+        def "s32k144_node"
+        {
+            uint64 clock_hz = 48000000
+            int node_id = 0
+            string console = "sim/uart/0"
+            string type = "arm-generic-fdt"
+            string builder = "manifest-qom"
+            string mcu = "nxp/s32k144"
+            def "cpus"
+            {
+                def "cpu0"
+                {
+                    string init_vtor = "0x00000000"
+                }
+            }
+            def "peripherals"
+            {
+                def "flash"
+                {
+                    string address = "0x00000000"
+                    string type = "Memory.MappedMemory"
+                    string size = "0x00080000"
+                }
+                def "sram"
+                {
+                    string address = "0x1FFF8000"
+                    string type = "Memory.MappedMemory"
+                    string size = "0x0000F000"
+                }
+                def "portb"
+                {
+                    string address = "0x4004A000"
+                    string lpuart0 = "lpuart0"
+                    string size = "4096"
+                    string type = "nxp-port"
+                }
+                def "portc"
+                {
+                    string address = "0x4004B000"
+                    string lpuart1 = "lpuart1"
+                    string size = "4096"
+                    string type = "nxp-port"
+                }
+                def "lpuart0"
+                {
+                    string address = "0x4006A000"
+                    string size = "4096"
+                    string type = "s32k144-lpuart"
+                }
+                def "lpuart1"
+                {
+                    string address = "0x4006B000"
+                    string link_name = "uart_s32k_g4"
+                    string node_id = "0"
+                    string size = "4096"
+                    string transport = "hub0"
+                    string type = "s32k144-lpuart"
+                }
+            }
+        }
+        def "stm32g474_node"
+        {
+            uint64 clock_hz = 16000000
+            int node_id = 1
+            string console = "sim/uart/1"
+            string type = "arm-generic-fdt"
+            string builder = "manifest-qom"
+            string mcu = "st/stm32g474"
+            def "cpus"
+            {
+                def "cpu0"
+                {
+                    string init_vtor = "0x08000000"
+                }
+            }
+            def "peripherals"
+            {
+                def "rcc"
+                {
+                    string address = "0x40021000"
+                    string size = "4096"
+                    string type = "st-rcc"
+                }
+                def "usart2"
+                {
+                    string address = "0x40004400"
+                    string size = "1024"
+                    string type = "st-usart"
+                }
+                def "usart1"
+                {
+                    string address = "0x40013800"
+                    string link_name = "uart_s32k_g4"
+                    string node_id = "1"
+                    string size = "1024"
+                    string transport = "hub0"
+                    string type = "st-usart"
+                }
+                def "fdcan1"
+                {
+                    string address = "0x40006400"
+                    string address2 = "0x4000A400"
+                    string link_name = "can_g4_ra6"
+                    string node_id = "1"
+                    string size = "1024"
+                    string size2 = "0x350"
+                    string transport = "hub0"
+                    string type = "st-fdcan-g4"
+                }
+            }
+        }
+        def "ra6m5_node"
+        {
+            uint64 clock_hz = 200000000
+            int node_id = 2
+            string console = "sim/uart/2"
+            string type = "arm-generic-fdt"
+            string builder = "manifest-qom"
+            string mcu = "renesas/ra6m5"
+            def "cpus"
+            {
+                def "cpu0"
+                {
+                    string init_vtor = "0x00000000"
+                }
+            }
+            def "peripherals"
+            {
+                def "flash"
+                {
+                    string address = "0x00000000"
+                    string type = "Memory.MappedMemory"
+                    string size = "0x00200000"
+                }
+                def "sram"
+                {
+                    string address = "0x20000000"
+                    string type = "Memory.MappedMemory"
+                    string size = "0x00080000"
+                }
+                def "sci0"
+                {
+                    string address = "0x40118000"
+                    string size = "0x1000"
+                    string type = "ra6m5-sci"
+                }
+                def "canfd0"
+                {
+                    string address = "0x400B0000"
+                    string link_name = "can_g4_ra6"
+                    string node_id = "2"
+                    string size = "0x00020000"
+                    string transport = "hub0"
+                    string type = "ra6m5-canfd"
+                }
+                def "etherc0"
+                {
+                    string address = "0x40114100"
+                    string link_name = "eth_ra6_rt1062"
+                    string node_id = "2"
+                    string size = "0x00001000"
+                    string transport = "hub0"
+                    string type = "ra6m5-etherc0"
+                }
+            }
+        }
+        def "rt1062_node"
+        {
+            uint64 clock_hz = 25000000
+            int node_id = 3
+            string console = "sim/uart/3"
+            string type = "arm-generic-fdt"
+            string builder = "manifest-qom"
+            string mcu = "nxp/rt1062"
+            def "cpus"
+            {
+                def "cpu0"
+                {
+                    string init_vtor = "0x00000000"
+                }
+            }
+            def "peripherals"
+            {
+                def "itcm"
+                {
+                    string address = "0x00000000"
+                    string type = "Memory.MappedMemory"
+                    string size = "0x00020000"
+                }
+                def "dtcm"
+                {
+                    string address = "0x20000000"
+                    string type = "Memory.MappedMemory"
+                    string size = "0x00020000"
+                }
+                def "lpuart1"
+                {
+                    string address = "0x40184000"
+                    string size = "0x1000"
+                    string type = "imxrt-lpuart"
+                }
+                def "enet"
+                {
+                    string address = "0x402D8000"
+                    string link_name = "eth_ra6_rt1062"
+                    string node_id = "3"
+                    string size = "0x00004000"
+                    string transport = "hub0"
+                    string type = "nxp-enet"
+                }
+            }
+        }
+    }
+    def "topology"
+    {
+        string interleaving = "fast"
+        def "links"
+        {
+            def "uart_s32k_g4"
+            {
+                rel nodes = [</world/nodes/s32k144_node>, </world/nodes/stm32g474_node>]
+                string type = "uart"
+                int64 baud_rate = 115200
+            }
+            def "can_g4_ra6"
+            {
+                rel nodes = [</world/nodes/stm32g474_node>, </world/nodes/ra6m5_node>]
+                string type = "canfd"
+                string standard = "can-2.0b"
+                int64 baud_rate = 500000
+            }
+            def "eth_ra6_rt1062"
+            {
+                rel nodes = [</world/nodes/ra6m5_node>, </world/nodes/rt1062_node>]
+                string type = "ethernet"
+                string standard = "100base-tx"
+            }
+        }
+    }
+}

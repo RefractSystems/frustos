@@ -16,9 +16,11 @@
 #define RCC_APB1ENR1 (*(volatile uint32_t *)0x40021058u)
 #define FDCAN1_BASE 0x40006400u
 #define FDCAN_CCCR (*(volatile uint32_t *)(FDCAN1_BASE + 0x018u))
-#define FDCAN_TXBAR (*(volatile uint32_t *)(FDCAN1_BASE + 0x0D0u))
+/* RM0440 §44.4.30: FDCAN_TXBAR is at offset 0x0CC (0x0D0 is FDCAN_TXBCR). */
+#define FDCAN_TXBAR (*(volatile uint32_t *)(FDCAN1_BASE + 0x0CCu))
 #define SRAMCAN_BASE 0x4000A400u
-#define TXBUF0 ((volatile uint32_t *)(SRAMCAN_BASE + 0x000u))
+/* RM0440 §44.3.3: TX buffer 0 starts at word 158 (byte offset 0x278). */
+#define TXBUF0 ((volatile uint32_t *)(SRAMCAN_BASE + 0x278u))
 
 #define SCB_CPACR (*(volatile uint32_t *)0xE000ED88u)
 

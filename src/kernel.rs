@@ -2406,17 +2406,12 @@ impl KernelState {
         Ok(())
     }
 
-    /// Sends bytes (or a framed message) into a stream/message buffer from task context.
-    ///
-    /// # Errors
-    /// Returns [`KernelError`] on invalid/stale handle or scheduler not started when blocking.
-    pub fn stream_buffer_send(
+    fn try_stream_send(
         &mut self,
-        handle: GenHandle,
+        slot: usize,
         data: &[u8],
-        timeout: TickType,
-    ) -> Result<StreamOutcome, KernelError> {
-        let slot = self.resolve_stream_buffer(handle)?;
+        wake_on_empty: bool,
+    ) -> Result<(usize, bool), KernelError> {
         let (is_msg, sent) = {
             let sb = self
                 .stream_buffers
@@ -2429,24 +2424,71 @@ impl KernelState {
                 (false, sb.push_bytes(data))
             }
         };
-        if sent > 0 || data.is_empty() {
-            let wake_recv = {
-                let sb = self
-                    .stream_buffers
-                    .get_mut(slot)
-                    .ok_or(KernelError::InvalidHandle)?;
-                let should_wake = if is_msg {
-                    sb.len > 0
-                } else {
-                    sb.len >= sb.trigger_level
-                };
-                if should_wake {
-                    sb.wait_recv.take()
-                } else {
-                    None
-                }
+        if sent == 0 && !(wake_on_empty && data.is_empty()) {
+            return Ok((0, false));
+        }
+        let wake_recv = {
+            let sb = self
+                .stream_buffers
+                .get_mut(slot)
+                .ok_or(KernelError::InvalidHandle)?;
+            let should_wake = if is_msg {
+                sb.len > 0
+            } else {
+                sb.len >= sb.trigger_level
             };
-            if wake_recv.is_some_and(|w_slot| self.wake_stream_waiter(w_slot)) {
+            if should_wake {
+                sb.wait_recv.take()
+            } else {
+                None
+            }
+        };
+        let woke = wake_recv.is_some_and(|w_slot| self.wake_stream_waiter(w_slot));
+        Ok((sent, woke))
+    }
+
+    fn try_stream_receive(
+        &mut self,
+        slot: usize,
+        out: &mut [u8],
+        wake_on_empty: bool,
+    ) -> Result<(usize, bool), KernelError> {
+        let read = {
+            let sb = self
+                .stream_buffers
+                .get_mut(slot)
+                .ok_or(KernelError::InvalidHandle)?;
+            if sb.is_message_buffer {
+                sb.receive_message(out).unwrap_or(0)
+            } else {
+                sb.pop_bytes(out)
+            }
+        };
+        if read == 0 && !(wake_on_empty && out.is_empty()) {
+            return Ok((0, false));
+        }
+        let wake_send = self
+            .stream_buffers
+            .get_mut(slot)
+            .and_then(|sb| sb.wait_send.take());
+        let woke = wake_send.is_some_and(|w_slot| self.wake_stream_waiter(w_slot));
+        Ok((read, woke))
+    }
+
+    /// Sends bytes (or a framed message) into a stream/message buffer from task context.
+    ///
+    /// # Errors
+    /// Returns [`KernelError`] on invalid/stale handle or scheduler not started when blocking.
+    pub fn stream_buffer_send(
+        &mut self,
+        handle: GenHandle,
+        data: &[u8],
+        timeout: TickType,
+    ) -> Result<StreamOutcome, KernelError> {
+        let slot = self.resolve_stream_buffer(handle)?;
+        let (sent, woke) = self.try_stream_send(slot, data, true)?;
+        if sent > 0 || data.is_empty() {
+            if woke {
                 self.current_task = self.pick_highest_ready_slot();
             }
             return Ok(StreamOutcome::Completed(sent));
@@ -2473,40 +2515,8 @@ impl KernelState {
         data: &[u8],
     ) -> Result<(usize, bool), KernelError> {
         let slot = self.resolve_stream_buffer(handle)?;
-        let (is_msg, sent) = {
-            let sb = self
-                .stream_buffers
-                .get_mut(slot)
-                .ok_or(KernelError::InvalidHandle)?;
-            if sb.is_message_buffer {
-                let ok = sb.send_message(data);
-                (true, if ok { data.len() } else { 0 })
-            } else {
-                (false, sb.push_bytes(data))
-            }
-        };
-        let mut woke_higher = false;
-        if sent > 0 {
-            let wake_recv = {
-                let sb = self
-                    .stream_buffers
-                    .get_mut(slot)
-                    .ok_or(KernelError::InvalidHandle)?;
-                let should_wake = if is_msg {
-                    sb.len > 0
-                } else {
-                    sb.len >= sb.trigger_level
-                };
-                if should_wake {
-                    sb.wait_recv.take()
-                } else {
-                    None
-                }
-            };
-            if wake_recv.is_some_and(|w_slot| self.wake_stream_waiter(w_slot)) {
-                woke_higher = self.has_higher_ready_than_current();
-            }
-        }
+        let (sent, woke) = self.try_stream_send(slot, data, false)?;
+        let woke_higher = woke && self.has_higher_ready_than_current();
         Ok((sent, woke_higher))
     }
 
@@ -2521,23 +2531,9 @@ impl KernelState {
         timeout: TickType,
     ) -> Result<StreamOutcome, KernelError> {
         let slot = self.resolve_stream_buffer(handle)?;
-        let read = {
-            let sb = self
-                .stream_buffers
-                .get_mut(slot)
-                .ok_or(KernelError::InvalidHandle)?;
-            if sb.is_message_buffer {
-                sb.receive_message(out).unwrap_or(0)
-            } else {
-                sb.pop_bytes(out)
-            }
-        };
+        let (read, woke) = self.try_stream_receive(slot, out, true)?;
         if read > 0 || out.is_empty() {
-            let wake_send = self
-                .stream_buffers
-                .get_mut(slot)
-                .and_then(|sb| sb.wait_send.take());
-            if wake_send.is_some_and(|w_slot| self.wake_stream_waiter(w_slot)) {
+            if woke {
                 self.current_task = self.pick_highest_ready_slot();
             }
             return Ok(StreamOutcome::Completed(read));
@@ -2564,27 +2560,8 @@ impl KernelState {
         out: &mut [u8],
     ) -> Result<(usize, bool), KernelError> {
         let slot = self.resolve_stream_buffer(handle)?;
-        let read = {
-            let sb = self
-                .stream_buffers
-                .get_mut(slot)
-                .ok_or(KernelError::InvalidHandle)?;
-            if sb.is_message_buffer {
-                sb.receive_message(out).unwrap_or(0)
-            } else {
-                sb.pop_bytes(out)
-            }
-        };
-        let mut woke_higher = false;
-        if read > 0 {
-            let wake_send = self
-                .stream_buffers
-                .get_mut(slot)
-                .and_then(|sb| sb.wait_send.take());
-            if wake_send.is_some_and(|w_slot| self.wake_stream_waiter(w_slot)) {
-                woke_higher = self.has_higher_ready_than_current();
-            }
-        }
+        let (read, woke) = self.try_stream_receive(slot, out, false)?;
+        let woke_higher = woke && self.has_higher_ready_than_current();
         Ok((read, woke_higher))
     }
 
@@ -2697,10 +2674,11 @@ impl KernelState {
         }
     }
 
-    fn block_current_on_queue_send(
+    fn block_current_on_queue(
         &mut self,
         slot: usize,
         q_slot: usize,
+        on_send: bool,
     ) -> Result<(), KernelError> {
         let q_idx = u8::try_from(q_slot).map_err(|_| KernelError::InvalidHandle)?;
         let prio = self.tasks.get(slot).map_or(0, |t| t.priority);
@@ -2711,11 +2689,28 @@ impl KernelState {
             tcb.state = TaskState::Blocked;
         }
         if let Some(q) = self.queues.get_mut(q_slot) {
-            q.wait_send
-                .insert_sorted(&mut self.nodes, slot, ListId::WaitSend(q_idx), sort_key);
+            if on_send {
+                q.wait_send
+                    .insert_sorted(&mut self.nodes, slot, ListId::WaitSend(q_idx), sort_key);
+            } else {
+                q.wait_recv.insert_sorted(
+                    &mut self.nodes,
+                    slot,
+                    ListId::WaitReceive(q_idx),
+                    sort_key,
+                );
+            }
         }
         self.current_task = self.pick_highest_ready_slot();
         Ok(())
+    }
+
+    fn block_current_on_queue_send(
+        &mut self,
+        slot: usize,
+        q_slot: usize,
+    ) -> Result<(), KernelError> {
+        self.block_current_on_queue(slot, q_slot, true)
     }
 
     fn block_current_on_queue_recv(
@@ -2723,20 +2718,7 @@ impl KernelState {
         slot: usize,
         q_slot: usize,
     ) -> Result<(), KernelError> {
-        let q_idx = u8::try_from(q_slot).map_err(|_| KernelError::InvalidHandle)?;
-        let prio = self.tasks.get(slot).map_or(0, |t| t.priority);
-        let sort_key = TickType::MAX.saturating_sub(u32::from(prio));
-        self.unlink_current_list(slot);
-        self.clear_stream_waiter(slot);
-        if let Some(tcb) = self.tasks.get_mut(slot) {
-            tcb.state = TaskState::Blocked;
-        }
-        if let Some(q) = self.queues.get_mut(q_slot) {
-            q.wait_recv
-                .insert_sorted(&mut self.nodes, slot, ListId::WaitReceive(q_idx), sort_key);
-        }
-        self.current_task = self.pick_highest_ready_slot();
-        Ok(())
+        self.block_current_on_queue(slot, q_slot, false)
     }
 
     fn wake_highest_queue_waiter(&mut self, q_slot: usize, wake_send: bool) -> bool {

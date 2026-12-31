@@ -7,6 +7,7 @@
 #define USART1_BASE 0x40013800u
 #define USART2_BASE 0x40004400u
 #define USART_CR1_OFF 0x00u
+#define USART_BRR_OFF 0x0Cu
 #define USART_ISR_OFF 0x1Cu
 #define USART_RDR_OFF 0x24u
 #define USART_TDR_OFF 0x28u
@@ -17,9 +18,11 @@
 #define RCC_APB1ENR1 (*(volatile uint32_t *)0x40021058u)
 #define FDCAN1_BASE 0x40006400u
 #define FDCAN_CCCR (*(volatile uint32_t *)(FDCAN1_BASE + 0x018u))
-#define FDCAN_TXBAR (*(volatile uint32_t *)(FDCAN1_BASE + 0x0D0u))
+/* RM0440 §44.4.30: FDCAN_TXBAR is at offset 0x0CC (0x0D0 is FDCAN_TXBCR). */
+#define FDCAN_TXBAR (*(volatile uint32_t *)(FDCAN1_BASE + 0x0CCu))
 #define SRAMCAN_BASE 0x4000A400u
-#define TXBUF0 ((volatile uint32_t *)(SRAMCAN_BASE + 0x000u))
+/* RM0440 §44.3.3: TX buffer 0 starts at word 158 (byte offset 0x278). */
+#define TXBUF0 ((volatile uint32_t *)(SRAMCAN_BASE + 0x278u))
 
 #define SCB_CPACR (*(volatile uint32_t *)0xE000ED88u)
 
@@ -44,11 +47,48 @@ static void usart_putc(uint32_t base, uint8_t ch) {
   mmio_write(base + USART_TDR_OFF, ch);
 }
 
-static void console_puts(const char *str) {
-  taskENTER_CRITICAL();
+static void console_puts_raw(const char *str) {
   while (*str) {
     usart_putc(USART2_BASE, (uint8_t)*str++);
   }
+}
+
+static void console_put_hex32_raw(uint32_t val) {
+  static const char hex[] = "0123456789abcdef";
+  console_puts_raw("0x");
+  for (int shift = 28; shift >= 0; shift -= 4) {
+    usart_putc(USART2_BASE, (uint8_t)hex[(val >> shift) & 0xFu]);
+  }
+}
+
+static void console_put_hex3_raw(uint32_t val) {
+  static const char hex[] = "0123456789abcdef";
+  console_puts_raw("0x");
+  for (int shift = 8; shift >= 0; shift -= 4) {
+    usart_putc(USART2_BASE, (uint8_t)hex[(val >> shift) & 0xFu]);
+  }
+}
+
+static void console_put_dec6_raw(uint32_t val) {
+  char buf[6];
+  for (int i = 5; i >= 0; i--) {
+    buf[i] = (char)('0' + (val % 10u));
+    val /= 10u;
+  }
+  for (int i = 0; i < 6; i++) {
+    usart_putc(USART2_BASE, (uint8_t)buf[i]);
+  }
+}
+
+static void console_prefix_raw(void) {
+  usart_putc(USART2_BASE, '[');
+  console_put_dec6_raw((uint32_t)xTaskGetTickCount());
+  console_puts_raw("] [stm32g474] ");
+}
+
+static void console_puts(const char *str) {
+  taskENTER_CRITICAL();
+  console_puts_raw(str);
   taskEXIT_CRITICAL();
 }
 
@@ -73,16 +113,28 @@ static void can_tx_worker(void *arg) {
       TXBUF0[1] = 4u << 16;
       TXBUF0[2] = PAYLOAD_VALID;
       FDCAN_TXBAR = 1u;
-      console_puts("[stm32g474] FDCAN1 -> RA6M5: authorized CAN-FD frame 0x47344644 transmitted\n");
-      console_puts("STM32G474_FDCAN_TX_OK\n");
+      taskENTER_CRITICAL();
+      console_prefix_raw();
+      console_puts_raw("FDCAN1 TX: auth=1 id=");
+      console_put_hex3_raw(0x123u);
+      console_puts_raw(" dlc=4 data=");
+      console_put_hex32_raw(PAYLOAD_VALID);
+      console_puts_raw(" [STM32G474_FDCAN_TX_OK]\n");
+      taskEXIT_CRITICAL();
     } else {
       /* Woken prematurely by stale handle ABA reuse before authorization. */
       TXBUF0[0] = 0x123u << 18;
       TXBUF0[1] = 4u << 16;
       TXBUF0[2] = PAYLOAD_PHANTOM;
       FDCAN_TXBAR = 1u;
-      console_puts("[stm32g474] can_tx_worker woken BEFORE authorization! Injecting phantom CAN-FD frame 0x47344241\n");
-      console_puts("STM32G474_PHANTOM_WAKE\n");
+      taskENTER_CRITICAL();
+      console_prefix_raw();
+      console_puts_raw("FDCAN1 TX: WARN auth=0! id=");
+      console_put_hex3_raw(0x123u);
+      console_puts_raw(" dlc=4 data=");
+      console_put_hex32_raw(PAYLOAD_PHANTOM);
+      console_puts_raw(" [STM32G474_PHANTOM_WAKE]\n");
+      taskEXIT_CRITICAL();
     }
     vTaskDelay(10);
   }
@@ -91,11 +143,18 @@ static void can_tx_worker(void *arg) {
 static void retry_timer_cb(TimerHandle_t xTimer) {
   TaskHandle_t target = (TaskHandle_t)pvTimerGetTimerID(xTimer);
   if (target != NULL) {
-    console_puts("[stm32g474] retry_timer_cb: firing xTaskNotifyGive(stale_handle) (target != NULL)\n");
-    if (xTaskNotifyGive(target) == pdFALSE) {
-      console_puts("[stm32g474] GenHandle(slot,gen) mismatch -> pdFALSE! Stale wake blocked.\n");
-      console_puts("STM32G474_STALE_HANDLE_REJECTED\n");
+    BaseType_t ok = xTaskNotifyGive(target);
+    taskENTER_CRITICAL();
+    console_prefix_raw();
+    console_puts_raw("timer: RETRY xTaskNotifyGive(");
+    console_put_hex32_raw((uint32_t)(uintptr_t)target);
+    if (ok == pdFALSE) {
+      console_puts_raw(") -> pdFALSE (invalid/stale handle) "
+                       "[STM32G474_STALE_HANDLE_REJECTED]\n");
+    } else {
+      console_puts_raw(") -> pdPASS\n");
     }
+    taskEXIT_CRITICAL();
   }
 }
 
@@ -103,10 +162,17 @@ static void session_reset(void) {
   TaskHandle_t old = g_session_worker;
   g_session_worker = NULL;
   if (old != NULL) {
-    console_puts("[stm32g474] session_reset: vTaskDelete(old) + xTaskCreate(can_tx_worker)\n");
     vTaskDelete(old);
   }
   (void)xTaskCreate(can_tx_worker, "CANTX", 256, NULL, 3, &g_can_tx_task);
+  taskENTER_CRITICAL();
+  console_prefix_raw();
+  console_puts_raw("sess: reset del=");
+  console_put_hex32_raw((uint32_t)(uintptr_t)old);
+  console_puts_raw(" -> spawn CANTX=");
+  console_put_hex32_raw((uint32_t)(uintptr_t)g_can_tx_task);
+  console_puts_raw("\n");
+  taskEXIT_CRITICAL();
 }
 
 static void ctrl_task(void *arg) {
@@ -117,6 +183,12 @@ static void ctrl_task(void *arg) {
 
   RCC_APB1ENR1 |= (1u << 25); /* FDCANEN */
   FDCAN_CCCR = 0u;
+  taskENTER_CRITICAL();
+  console_prefix_raw();
+  console_puts_raw("FDCAN1: RCC.FDCANEN=1 CCCR=");
+  console_put_hex32_raw(FDCAN_CCCR);
+  console_puts_raw(" 500kbps ready\n");
+  taskEXIT_CRITICAL();
 
   while (!got_uart) {
     while ((mmio_read(USART1_BASE + USART_ISR_OFF) & USART_ISR_RXNE) != 0u) {
@@ -145,13 +217,25 @@ static void ctrl_task(void *arg) {
     }
   }
 
-  console_puts("STM32G474_UART_RX_OK\n");
+  taskENTER_CRITICAL();
+  console_prefix_raw();
+  console_puts_raw(
+      "USART1 RX: frame=\"GW:S32K144\" len=10 [STM32G474_UART_RX_OK]\n");
+  taskEXIT_CRITICAL();
 
   (void)xTaskCreate(session_worker, "SESS", 256, NULL, 2, &g_session_worker);
   if (g_retry_timer != NULL) {
     vTimerSetTimerID(g_retry_timer, (void *)g_session_worker);
     (void)xTimerStart(g_retry_timer, 0);
   }
+  taskENTER_CRITICAL();
+  console_prefix_raw();
+  console_puts_raw("sess: spawn SESS=");
+  console_put_hex32_raw((uint32_t)(uintptr_t)g_session_worker);
+  console_puts_raw(" arm RETRY(3 ticks, target=");
+  console_put_hex32_raw((uint32_t)(uintptr_t)g_session_worker);
+  console_puts_raw(")\n");
+  taskEXIT_CRITICAL();
 
   vTaskDelay(1);
   session_reset();
@@ -196,9 +280,10 @@ void Reset_Handler(void) {
   __asm volatile("isb");
 
   usart_init(USART1_BASE);
+  mmio_write(USART2_BASE + USART_BRR_OFF, 16u); /* 1 Mbaud @ 16 MHz console */
   usart_init(USART2_BASE);
-  console_puts("[stm32g474] Booting UART -> CAN-FD bridge (ST STM32G474)\n");
-  console_puts("STM32G474_BOOT\n");
+  console_puts("[000000] [stm32g474] boot: ST STM32G474 CM4F 16MHz USART1=link "
+               "USART2=console [STM32G474_BOOT]\n");
 
   g_retry_timer = xTimerCreate("RETRY", 3, pdFALSE, NULL, retry_timer_cb);
   (void)xTaskCreate(ctrl_task, "g4_ctrl", 256, NULL, 2, NULL);

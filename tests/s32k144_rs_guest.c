@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 
+#define PORTB_PCR0 (*(volatile uint32_t *)0x4004A000u)
+#define PORTB_PCR1 (*(volatile uint32_t *)0x4004A004u)
 #define PORTC_PCR6 (*(volatile uint32_t *)0x4004B018u)
 #define PORTC_PCR7 (*(volatile uint32_t *)0x4004B01Cu)
 #define LPUART0_BASE 0x4006A000u
@@ -42,13 +44,19 @@ static void lpuart_puts(uint32_t base, const char *str) {
 }
 
 static void console_puts(const char *str) {
-  (void)str;
+  taskENTER_CRITICAL();
+  while (*str) {
+    lpuart_putc(LPUART0_BASE, (uint8_t)*str++);
+  }
+  taskEXIT_CRITICAL();
 }
 
 static void uart_tx_task(void *arg) {
   (void)arg;
   vTaskDelay(10);
   lpuart_puts(LPUART1_BASE, "GW:S32K144\n");
+  console_puts("[s32k144] LPUART1 -> STM32G474: sent trigger \"GW:S32K144\" "
+               "(11 bytes)\n");
   console_puts("S32K144_UART_TX_OK\n");
   for (;;) {
     vTaskDelay(100);
@@ -82,9 +90,14 @@ void Reset_Handler(void) {
   __asm volatile("dsb");
   __asm volatile("isb");
 
+  PORTB_PCR0 = 0x200u;
+  PORTB_PCR1 = 0x200u;
   PORTC_PCR6 = 0x200u;
   PORTC_PCR7 = 0x200u;
+  lpuart_init(LPUART0_BASE);
   lpuart_init(LPUART1_BASE);
+  console_puts("[s32k144] Booting UART trigger node (NXP S32K144, Cortex-M4F, "
+               "48 MHz)\n");
   console_puts("S32K144_FRUSTOS_BOOT\n");
 
   (void)xTaskCreate(uart_tx_task, "s32k_tx", 256, NULL, 2, NULL);

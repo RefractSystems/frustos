@@ -66,12 +66,16 @@ def _c_kernel_archive(
         name = name,
         srcs = base_srcs + (extra_srcs or []),
         outs = ["lib{}.a".format(name)],
+        tools = ["@freertos_kernel_v11_1_0//file"],
         cmd = """
             set -euo pipefail
-            KSRC="tests/fixtures/guest_apps/freertos_nrf52840/vendor/FreeRTOS-Kernel"
             HDIR=\"""" + hdir + """\"
             TMPD=$$(mktemp -d)
             trap 'rm -rf "$$TMPD"' EXIT
+            KSRC="$$TMPD/ksrc"
+            mkdir -p "$$KSRC"
+            tar -xzf "$(location @freertos_kernel_v11_1_0//file)" -C "$$KSRC" --strip-components=1 --wildcards \
+                '*/include/*.h' '*/tasks.c' '*/list.c' '*/queue.c' '*/portable/GCC/ARM_CM4F/*' '*/portable/MemMang/heap_4.c'
             """ + cfg_cmd + """
             CFLAGS=\"""" + cflags + """ -I$$TMPD -I$$HDIR -I$$KSRC/include """ + inc_extra + """\"
             """ + port_cmds + """
@@ -228,7 +232,7 @@ def freertos_rs_parity_elfs():
         _guest_obj("{}_demo_esp32c6_guest_o".format(prefix), "rv32", "tests/{}_demo_guest.c".format(prefix), hdrs)
 
     _parity_elfs("sync", "arm", ":sync_demo_nrf52840_guest_o", "//tests/fixtures/guest_apps/freertos_nrf52840_3node_relay:freertos_c_a")
-    _parity_elfs("sync", "rv32", ":sync_demo_esp32c6_guest_o", ":freertos_c_riscv32_a")
+    _parity_elfs("sync", "rv32", ":sync_demo_esp32c6_guest_o", ":freertos_c_riscv32_a", extra_rs_deps = [":esp32c6_systimer_o"], c_extra_deps = [":esp32c6_systimer_o"])
 
     native.genrule(
         name = "freertos_kernel_timers_c",
@@ -276,13 +280,15 @@ def freertos_rs_parity_elfs():
         name = "notify_oracle_shim_nrf52840_o",
         srcs = ["//tests/fixtures/guest_apps/freertos_nrf52840:fixtures", "tests/notify_oracle_shim.c"],
         outs = ["notify_oracle_shim_nrf52840.o"],
-        cmd = "set -euo pipefail; KSRC=tests/fixtures/guest_apps/freertos_nrf52840/vendor/FreeRTOS-Kernel; HDIR=tests/fixtures/guest_apps/freertos_nrf52840/harness; clang " + _ARM_CFLAGS + " " + _COMMON_C_FLAGS + " -I$$HDIR -I$$KSRC/include -I$$KSRC/portable/GCC/ARM_CM4F -c examples/frustos/tests/notify_oracle_shim.c -o $@",
+        tools = ["@freertos_kernel_v11_1_0//file"],
+        cmd = "set -euo pipefail; TMPD=$$(mktemp -d); trap 'rm -rf \"$$TMPD\"' EXIT; KSRC=\"$$TMPD/ksrc\"; mkdir -p \"$$KSRC\"; tar -xzf \"$(location @freertos_kernel_v11_1_0//file)\" -C \"$$KSRC\" --strip-components=1 --wildcards '*/include/*.h' '*/portable/GCC/ARM_CM4F/*'; HDIR=tests/fixtures/guest_apps/freertos_nrf52840/harness; clang " + _ARM_CFLAGS + " " + _COMMON_C_FLAGS + " -I$$HDIR -I$$KSRC/include -I$$KSRC/portable/GCC/ARM_CM4F -c examples/frustos/tests/notify_oracle_shim.c -o $@",
     )
     native.genrule(
         name = "notify_oracle_shim_esp32c6_o",
-        srcs = ["//tests/fixtures/guest_apps/esp32c6_freertos_demo:fixtures", "//tests/fixtures/guest_apps/freertos_nrf52840:fixtures", "tests/notify_oracle_shim.c"],
+        srcs = ["//tests/fixtures/guest_apps/esp32c6_freertos_demo:fixtures", "tests/notify_oracle_shim.c"],
         outs = ["notify_oracle_shim_esp32c6.o"],
-        cmd = "set -euo pipefail; KSRC=tests/fixtures/guest_apps/freertos_nrf52840/vendor/FreeRTOS-Kernel; HDIR=tests/fixtures/guest_apps/esp32c6_freertos_demo/harness; clang " + _RV32_CFLAGS + " " + _COMMON_C_FLAGS + " -I$$HDIR -I$$KSRC/include -c examples/frustos/tests/notify_oracle_shim.c -o $@",
+        tools = ["@freertos_kernel_v11_1_0//file"],
+        cmd = "set -euo pipefail; TMPD=$$(mktemp -d); trap 'rm -rf \"$$TMPD\"' EXIT; KSRC=\"$$TMPD/ksrc\"; mkdir -p \"$$KSRC\"; tar -xzf \"$(location @freertos_kernel_v11_1_0//file)\" -C \"$$KSRC\" --strip-components=1 --wildcards '*/include/*.h'; HDIR=tests/fixtures/guest_apps/esp32c6_freertos_demo/harness; clang " + _RV32_CFLAGS + " " + _COMMON_C_FLAGS + " -I$$HDIR -I$$KSRC/include -c examples/frustos/tests/notify_oracle_shim.c -o $@",
     )
     _parity_elfs("notify", "arm", ":notify_demo_nrf52840_guest_o", "//tests/fixtures/guest_apps/freertos_nrf52840_3node_relay:freertos_c_a", c_extra_deps = [":notify_oracle_shim_nrf52840_o"])
     _parity_elfs("notify", "rv32", ":notify_demo_esp32c6_guest_o", ":freertos_c_riscv32_a", c_extra_deps = [":notify_oracle_shim_esp32c6_o"])

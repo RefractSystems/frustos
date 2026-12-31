@@ -37,7 +37,7 @@ port_guests = {
 hw_ports = sorted(
     p.stem
     for p in port_dir.glob("*.rs")
-    if p.stem not in {"mod", "test_port", "frames"}
+    if p.stem not in {"mod", "test_port", "frames", "cortex_m_fpu"}
 )
 assert hw_ports, "no hardware ports found under src/port/"
 
