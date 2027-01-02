@@ -17,10 +17,10 @@ use crate::stream_buffer::{StreamBufferSlot, StreamOutcome, MAX_STREAM_BUFFERS, 
 use crate::timers::{PendedFunctionCall, TimerSlot, MAX_PENDED_CALLS, MAX_TIMERS};
 use crate::types::{EventBits, TickType};
 
-/// Maximum 24-bit generation value before wrapping back to `1`.
-pub(crate) const MAX_GENERATION: u32 = 0x00FF_FFFF;
+/// Maximum 21-bit generation value before wrapping back to `1`.
+pub(crate) const MAX_GENERATION: u32 = 0x001F_FFFF;
 
-/// Advances a 24-bit generation counter, wrapping from [`MAX_GENERATION`] back to `1`.
+/// Advances a 21-bit generation counter, wrapping from [`MAX_GENERATION`] back to `1`.
 pub(crate) const fn next_generation(current: u32) -> u32 {
     if current >= MAX_GENERATION {
         1
@@ -83,35 +83,67 @@ pub enum KernelError {
     NotMutexOwner,
 }
 
-/// 32-bit C-ABI compatible generational handle: `(gen_24 << 8) | (slot_8 + 1)`.
+/// Object namespace tag stored in bits `29..32` of a 32-bit [`GenHandle`].
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum HandleKind {
+    Task = 1,
+    Queue = 2,
+    Timer = 3,
+    EventGroup = 4,
+    StreamBuffer = 5,
+}
+
+impl HandleKind {
+    const fn from_tag(tag: u32) -> Option<Self> {
+        match tag {
+            1 => Some(Self::Task),
+            2 => Some(Self::Queue),
+            3 => Some(Self::Timer),
+            4 => Some(Self::EventGroup),
+            5 => Some(Self::StreamBuffer),
+            _ => None,
+        }
+    }
+}
+
+/// 32-bit C-ABI compatible generational handle: `(kind_3 << 29) | (gen_21 << 8) | (slot_8 + 1)`.
 ///
 /// Encoding `slot + 1` in the low byte guarantees the raw `u32` is always non-zero,
-/// so C `NULL` (`0`) is never a valid handle.
+/// so C `NULL` (`0`) is never a valid handle. The 3-bit [`HandleKind`] tag prevents
+/// cross-type handle aliasing through `void *` APIs such as `pvTimerGetTimerID`.
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct GenHandle(NonZeroU32);
 
 impl GenHandle {
-    /// Packs `(slot, gen)` into a non-zero 32-bit generational handle.
+    /// Packs `(kind, slot, gen)` into a non-zero 32-bit type-tagged generational handle.
     #[must_use]
-    pub fn pack(slot: usize, generation: u32) -> Option<Self> {
+    pub fn pack_typed(kind: HandleKind, slot: usize, generation: u32) -> Option<Self> {
         if slot >= MAX_TASKS || !(1..=MAX_GENERATION).contains(&generation) {
             return None;
         }
         let slot_u32 = u32::try_from(slot).ok()?.checked_add(1)?;
-        let raw = (generation << 8) | slot_u32;
+        let raw = (u32::from(kind as u8) << 29) | (generation << 8) | slot_u32;
         NonZeroU32::new(raw).map(Self)
+    }
+
+    /// Packs `(slot, gen)` as a [`HandleKind::Task`] handle.
+    #[must_use]
+    pub fn pack(slot: usize, generation: u32) -> Option<Self> {
+        Self::pack_typed(HandleKind::Task, slot, generation)
     }
 
     /// Reconstructs a [`GenHandle`] from a raw 32-bit C-ABI value (`0` -> `Err(InvalidHandle)`).
     ///
     /// # Errors
-    /// Returns [`KernelError::InvalidHandle`] if `raw == 0` or encodes an invalid slot/generation.
+    /// Returns [`KernelError::InvalidHandle`] if `raw == 0` or encodes an invalid kind/slot/generation.
     pub fn from_raw_u32(raw: u32) -> Result<Self, KernelError> {
         let nz = NonZeroU32::new(raw).ok_or(KernelError::InvalidHandle)?;
         let slot_plus_one = (raw & 0xFF) as usize;
-        let generation = raw >> 8;
-        if slot_plus_one == 0 || slot_plus_one > MAX_TASKS || generation == 0 {
+        let generation = (raw >> 8) & MAX_GENERATION;
+        let kind = HandleKind::from_tag(raw >> 29);
+        if kind.is_none() || slot_plus_one == 0 || slot_plus_one > MAX_TASKS || generation == 0 {
             return Err(KernelError::InvalidHandle);
         }
         Ok(Self(nz))
@@ -123,16 +155,22 @@ impl GenHandle {
         self.0.get()
     }
 
+    /// Returns the object namespace tag.
+    #[must_use]
+    pub const fn kind(self) -> Option<HandleKind> {
+        HandleKind::from_tag(self.0.get() >> 29)
+    }
+
     /// Returns the zero-based arena slot index.
     #[must_use]
     pub const fn slot(self) -> usize {
         ((self.0.get() & 0xFF) as usize).saturating_sub(1)
     }
 
-    /// Returns the 24-bit generation tag.
+    /// Returns the 21-bit generation tag.
     #[must_use]
     pub const fn generation(self) -> u32 {
-        self.0.get() >> 8
+        (self.0.get() >> 8) & MAX_GENERATION
     }
 }
 
@@ -341,6 +379,9 @@ impl KernelState {
     /// # Errors
     /// Returns [`KernelError::InvalidHandle`] or [`KernelError::StaleHandle`].
     pub fn resolve_task(&self, handle: GenHandle) -> Result<usize, KernelError> {
+        if handle.kind() != Some(HandleKind::Task) {
+            return Err(KernelError::InvalidHandle);
+        }
         let slot = handle.slot();
         let tcb = self.tasks.get(slot).ok_or(KernelError::InvalidHandle)?;
         if !tcb.occupied || tcb.generation != handle.generation() {
@@ -868,7 +909,7 @@ impl KernelState {
                 recursive_count: 0,
             };
         }
-        GenHandle::pack(slot, generation).ok_or(KernelError::InvalidHandle)
+        GenHandle::pack_typed(HandleKind::Queue, slot, generation).ok_or(KernelError::InvalidHandle)
     }
 
     /// Resolves a queue [`GenHandle`] to its arena slot.
@@ -876,6 +917,9 @@ impl KernelState {
     /// # Errors
     /// Returns [`KernelError::InvalidHandle`] or [`KernelError::StaleHandle`].
     pub fn resolve_queue(&self, handle: GenHandle) -> Result<usize, KernelError> {
+        if handle.kind() != Some(HandleKind::Queue) {
+            return Err(KernelError::InvalidHandle);
+        }
         let slot = handle.slot();
         let q = self.queues.get(slot).ok_or(KernelError::InvalidHandle)?;
         if !q.occupied || q.generation != handle.generation() {
@@ -1710,6 +1754,9 @@ impl KernelState {
     }
 
     fn resolve_timer(&self, handle: GenHandle) -> Result<usize, KernelError> {
+        if handle.kind() != Some(HandleKind::Timer) {
+            return Err(KernelError::InvalidHandle);
+        }
         let slot = handle.slot();
         let t = self.timers.get(slot).ok_or(KernelError::InvalidHandle)?;
         if !t.occupied || t.generation != handle.generation() {
@@ -1749,7 +1796,8 @@ impl KernelState {
         t.expiry_tick = 0;
         t.timer_id = timer_id;
         t.callback_addr = callback_addr;
-        GenHandle::pack(slot, t.generation).ok_or(KernelError::InvalidHandle)
+        GenHandle::pack_typed(HandleKind::Timer, slot, t.generation)
+            .ok_or(KernelError::InvalidHandle)
     }
 
     /// Starts or restarts a software timer relative to the current tick count.
@@ -1847,7 +1895,7 @@ impl KernelState {
             t.occupied && t.active && now.wrapping_sub(t.expiry_tick) < (TickType::MAX / 2)
         })?;
         let t = self.timers.get_mut(slot)?;
-        let handle = GenHandle::pack(slot, t.generation)?;
+        let handle = GenHandle::pack_typed(HandleKind::Timer, slot, t.generation)?;
         let cb = t.callback_addr;
         if t.auto_reload {
             t.expiry_tick = now.wrapping_add(t.period_ticks);
@@ -1896,6 +1944,9 @@ impl KernelState {
     }
 
     fn resolve_event_group(&self, handle: GenHandle) -> Result<(usize, u32), KernelError> {
+        if handle.kind() != Some(HandleKind::EventGroup) {
+            return Err(KernelError::InvalidHandle);
+        }
         let slot = handle.slot();
         let entry = self
             .event_groups
@@ -1921,7 +1972,8 @@ impl KernelState {
                 entry.active = true;
                 entry.generation = generation;
                 entry.bits = 0;
-                return GenHandle::pack(slot, generation).ok_or(KernelError::ArenaFull);
+                return GenHandle::pack_typed(HandleKind::EventGroup, slot, generation)
+                    .ok_or(KernelError::ArenaFull);
             }
         }
         Err(KernelError::ArenaFull)
@@ -2338,6 +2390,9 @@ impl KernelState {
     }
 
     fn resolve_stream_buffer(&self, handle: GenHandle) -> Result<usize, KernelError> {
+        if handle.kind() != Some(HandleKind::StreamBuffer) {
+            return Err(KernelError::InvalidHandle);
+        }
         let slot = handle.slot();
         let sb = self
             .stream_buffers
@@ -2380,7 +2435,8 @@ impl KernelState {
             sb.capacity = capacity;
             sb.trigger_level = trigger_level;
         }
-        GenHandle::pack(slot, generation).ok_or(KernelError::InvalidHandle)
+        GenHandle::pack_typed(HandleKind::StreamBuffer, slot, generation)
+            .ok_or(KernelError::InvalidHandle)
     }
 
     /// Deletes a stream or message buffer, waking any waiting task.
@@ -3379,5 +3435,57 @@ mod tests {
             .expect("recreate stream buffer after wrap");
         assert_eq!(sb2.generation(), 1);
         assert_eq!(k.delete_stream_buffer(sb), Err(KernelError::StaleHandle));
+    }
+
+    #[test]
+    fn handle_kind_tag_prevents_cross_type_aliasing() {
+        let mut k = KernelState::new();
+        let task = k.create_task(b"t", 1, 0, 0, 0, 0).expect("task");
+        let queue = k.create_queue(1, 4).expect("queue");
+        let timer = k.create_timer(1, false, 0, 0).expect("timer");
+        let eg = k.create_event_group().expect("eg");
+        let sb = k.create_stream_buffer(4, 1, false).expect("sb");
+
+        // All five objects share slot=0, gen=1, yet their handles are distinct.
+        assert_eq!(task.slot(), queue.slot());
+        assert_eq!(task.generation(), queue.generation());
+        assert_ne!(task, queue);
+        assert_ne!(task, timer);
+        assert_ne!(task, eg);
+        assert_ne!(task, sb);
+
+        assert_eq!(task.kind(), Some(HandleKind::Task));
+        assert_eq!(queue.kind(), Some(HandleKind::Queue));
+        assert_eq!(timer.kind(), Some(HandleKind::Timer));
+        assert_eq!(eg.kind(), Some(HandleKind::EventGroup));
+        assert_eq!(sb.kind(), Some(HandleKind::StreamBuffer));
+
+        // Cross-type resolution is rejected even with matching (slot, gen).
+        assert_eq!(k.resolve_task(queue), Err(KernelError::InvalidHandle));
+        assert_eq!(
+            k.notify_task(queue, 0, 2, None),
+            Err(KernelError::InvalidHandle)
+        );
+        assert_eq!(k.resolve_queue(task), Err(KernelError::InvalidHandle));
+        assert_eq!(k.delete_timer(task), Err(KernelError::InvalidHandle));
+        assert_eq!(k.delete_event_group(task), Err(KernelError::InvalidHandle));
+        assert_eq!(
+            k.delete_stream_buffer(task),
+            Err(KernelError::InvalidHandle)
+        );
+
+        // Invalid kind tags (0, 6, 7) are rejected by from_raw_u32.
+        assert_eq!(
+            GenHandle::from_raw_u32((0 << 29) | (1 << 8) | 1),
+            Err(KernelError::InvalidHandle)
+        );
+        assert_eq!(
+            GenHandle::from_raw_u32((6 << 29) | (1 << 8) | 1),
+            Err(KernelError::InvalidHandle)
+        );
+        assert_eq!(
+            GenHandle::from_raw_u32((7 << 29) | (1 << 8) | 1),
+            Err(KernelError::InvalidHandle)
+        );
     }
 }

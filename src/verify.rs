@@ -14,7 +14,7 @@ mod kani_proofs {
     fn verify_gen_handle_roundtrip_and_invalid_rejected() {
         let slot: usize = kani::any();
         let generation: u32 = kani::any();
-        kani::assume(slot < MAX_TASKS && generation >= 1 && generation <= 0x00FF_FFFF);
+        kani::assume(slot < MAX_TASKS && generation >= 1 && generation <= 0x001F_FFFF);
 
         let handle = GenHandle::pack(slot, generation);
         kani::assert(handle.is_some(), "valid slot and nonzero gen must pack");

@@ -1,8 +1,8 @@
 //! Selective Verus deductive invariant proofs for `freertos-rs` — **abstract
 //! spec model** (not yet directly linked against `src/` types).
 //!
-//! Covers handle encoding (`src/kernel.rs` `GenHandle`: 24-bit generation in
-//! bits `8..32`, 1-based 8-bit slot in bits `0..8`), heap conservation/non-overlap,
+//! Covers handle encoding (`src/kernel.rs` `GenHandle`: 3-bit kind tag in bits
+//! `29..32`, 21-bit generation in bits `8..29`, 1-based 8-bit slot in bits `0..8`)
 //! and ring-buffer invariants.
 //!
 //! Run with: `verus --crate-type lib verus/kernel_invariants.rs`
@@ -13,12 +13,12 @@ use vstd::prelude::*;
 verus! {
 
 pub open spec fn valid_handle(slot: nat, generation: nat, max_tasks: nat) -> bool {
-    slot < max_tasks && generation >= 1 && generation <= 0x00FF_FFFFnat
+    slot < max_tasks && generation >= 1 && generation <= 0x001F_FFFFnat
 }
 
-/// Mirrors `GenHandle::pack` in `src/kernel.rs`: `(gen_24 << 8) | (slot_8 + 1)`.
+/// Mirrors `GenHandle::pack` in `src/kernel.rs`: `(kind_3 << 29) | (gen_21 << 8) | (slot_8 + 1)`.
 pub open spec fn pack_handle(slot: nat, generation: nat) -> nat {
-    (generation * 256nat) + (slot + 1)
+    (1nat * 536_870_912nat) + (generation * 256nat) + (slot + 1)
 }
 
 pub open spec fn unpack_slot(raw: nat) -> nat {
@@ -26,7 +26,7 @@ pub open spec fn unpack_slot(raw: nat) -> nat {
 }
 
 pub open spec fn unpack_gen(raw: nat) -> nat {
-    raw / 256nat
+    (raw / 256nat) % 2_097_152nat
 }
 
 pub proof fn lemma_handle_roundtrip(slot: nat, generation: nat, max_tasks: nat)
@@ -36,17 +36,18 @@ pub proof fn lemma_handle_roundtrip(slot: nat, generation: nat, max_tasks: nat)
     ensures
         unpack_slot(pack_handle(slot, generation)) == slot,
         unpack_gen(pack_handle(slot, generation)) == generation,
-        pack_handle(slot, generation) >= 257nat,
+        pack_handle(slot, generation) >= 536_871_169nat,
         pack_handle(slot, generation) <= 0xFFFF_FFFFnat,
 {
     let raw = pack_handle(slot, generation);
     let slot_plus_one = slot + 1;
-    assert(raw == generation * 256nat + slot_plus_one);
     assert(slot_plus_one >= 1 && slot_plus_one <= 255nat);
     assert(raw % 256nat == slot_plus_one) by (nonlinear_arith)
-        requires raw == generation * 256nat + slot_plus_one, slot_plus_one < 256nat;
-    assert(raw / 256nat == generation) by (nonlinear_arith)
-        requires raw == generation * 256nat + slot_plus_one, slot_plus_one < 256nat;
+        requires raw == 536_870_912nat + generation * 256nat + slot_plus_one, slot_plus_one < 256nat;
+    assert((raw / 256nat) % 2_097_152nat == generation) by (nonlinear_arith)
+        requires raw == 536_870_912nat + generation * 256nat + slot_plus_one,
+            slot_plus_one < 256nat,
+            generation <= 0x001F_FFFFnat;
 }
 
 pub open spec fn valid_ring(head: nat, tail: nat, len: nat, cap: nat) -> bool {
