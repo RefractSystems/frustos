@@ -988,7 +988,11 @@ pub unsafe extern "C" fn xTimerStart(x_timer: TimerHandle, _x_ticks_to_wait: Tic
     let Some(h) = timer_handle_to_gen(x_timer) else {
         return PD_FALSE;
     };
-    if KERNEL.lock().start_timer(h).is_ok() {
+    if KERNEL
+        .lock()
+        .timer_cmd_async_or_sync(crate::timers::TimerCommandKind::Start, h)
+        .is_ok()
+    {
         PD_TRUE
     } else {
         PD_FALSE
@@ -1020,7 +1024,11 @@ pub unsafe extern "C" fn xTimerReset(x_timer: TimerHandle, _x_ticks_to_wait: Tic
     let Some(h) = timer_handle_to_gen(x_timer) else {
         return PD_FALSE;
     };
-    if KERNEL.lock().reset_timer(h).is_ok() {
+    if KERNEL
+        .lock()
+        .timer_cmd_async_or_sync(crate::timers::TimerCommandKind::Reset, h)
+        .is_ok()
+    {
         PD_TRUE
     } else {
         PD_FALSE
@@ -1039,7 +1047,11 @@ pub unsafe extern "C" fn xTimerDelete(
     let Some(h) = timer_handle_to_gen(x_timer) else {
         return PD_FALSE;
     };
-    if KERNEL.lock().delete_timer(h).is_ok() {
+    if KERNEL
+        .lock()
+        .timer_cmd_async_or_sync(crate::timers::TimerCommandKind::Delete, h)
+        .is_ok()
+    {
         PD_TRUE
     } else {
         PD_FALSE

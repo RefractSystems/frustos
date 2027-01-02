@@ -16,7 +16,10 @@ pub const MAX_TIMER_COMMANDS: usize = 16;
 /// Asynchronous command sent to the `Tmr Svc` daemon queue.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum TimerCommandKind {
+    Start,
     Stop,
+    Reset,
+    Delete,
 }
 
 /// Entry in the `Tmr Svc` asynchronous command queue.

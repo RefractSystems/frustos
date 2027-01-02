@@ -50,6 +50,28 @@ pub proof fn lemma_handle_roundtrip(slot: nat, generation: nat, max_tasks: nat)
             generation <= 0x001F_FFFFnat;
 }
 
+/// Bit-exact `u32` verification matching `GenHandle::pack_typed` and `slot()`/`generation()`/`kind()`.
+pub proof fn lemma_pack_unpack_u32_bit_exact(kind: u32, generation: u32, slot: u32)
+    requires
+        kind >= 1u32 && kind <= 5u32,
+        generation >= 1u32 && generation <= 0x001F_FFFFu32,
+        slot < 255u32,
+    ensures
+        (((kind << 29u32) | (generation << 8u32) | ((slot + 1u32) as u32)) >> 29u32) == kind,
+        ((((kind << 29u32) | (generation << 8u32) | ((slot + 1u32) as u32)) >> 8u32) & 0x001F_FFFFu32) == generation,
+        (((kind << 29u32) | (generation << 8u32) | ((slot + 1u32) as u32)) & 0xFFu32) == ((slot + 1u32) as u32),
+        ((kind << 29u32) | (generation << 8u32) | ((slot + 1u32) as u32)) != 0u32,
+{
+    assert((((kind << 29u32) | (generation << 8u32) | ((slot + 1u32) as u32)) >> 29u32) == kind) by (bit_vector)
+        requires kind >= 1u32 && kind <= 5u32, generation >= 1u32 && generation <= 0x001F_FFFFu32, slot < 255u32;
+    assert(((((kind << 29u32) | (generation << 8u32) | ((slot + 1u32) as u32)) >> 8u32) & 0x001F_FFFFu32) == generation) by (bit_vector)
+        requires kind >= 1u32 && kind <= 5u32, generation >= 1u32 && generation <= 0x001F_FFFFu32, slot < 255u32;
+    assert((((kind << 29u32) | (generation << 8u32) | ((slot + 1u32) as u32)) & 0xFFu32) == ((slot + 1u32) as u32)) by (bit_vector)
+        requires kind >= 1u32 && kind <= 5u32, generation >= 1u32 && generation <= 0x001F_FFFFu32, slot < 255u32;
+    assert(((kind << 29u32) | (generation << 8u32) | ((slot + 1u32) as u32)) != 0u32) by (bit_vector)
+        requires kind >= 1u32 && kind <= 5u32, generation >= 1u32 && generation <= 0x001F_FFFFu32, slot < 255u32;
+}
+
 pub open spec fn valid_ring(head: nat, tail: nat, len: nat, cap: nat) -> bool {
     cap >= 1 && len <= cap && head < cap && tail < cap
         && tail == ((head + len) % cap)
