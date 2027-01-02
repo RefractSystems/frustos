@@ -2,7 +2,7 @@
 
 use crate::types::EventBits;
 
-pub const MAX_EVENT_GROUPS: usize = 16;
+pub const MAX_EVENT_GROUPS: usize = crate::config::MAX_EVENT_GROUPS;
 pub const EVENT_BITS_MASK: EventBits = 0x00FF_FFFF;
 
 ///Outcome of an event-group wait or sync attempt in `KernelState`.

@@ -5,6 +5,7 @@
 #![cfg_attr(all(not(test), target_os = "none"), no_std)]
 
 pub mod allocator;
+pub mod config;
 pub mod event_groups;
 pub mod ffi;
 pub mod heap;

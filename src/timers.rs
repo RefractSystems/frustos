@@ -5,10 +5,26 @@
 use crate::types::TickType;
 
 /// Maximum number of software timers in the static kernel arena.
-pub const MAX_TIMERS: usize = 16;
+pub const MAX_TIMERS: usize = crate::config::MAX_TIMERS;
 
 /// Maximum number of deferred pended function calls queued for the timer daemon.
 pub const MAX_PENDED_CALLS: usize = 16;
+
+/// Maximum number of asynchronous timer commands queued for the `Tmr Svc` daemon.
+pub const MAX_TIMER_COMMANDS: usize = 16;
+
+/// Asynchronous command sent to the `Tmr Svc` daemon queue.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum TimerCommandKind {
+    Stop,
+}
+
+/// Entry in the `Tmr Svc` asynchronous command queue.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct TimerCommand {
+    pub kind: TimerCommandKind,
+    pub handle_raw: u32,
+}
 
 /// Deferred function call queued via `xTimerPendFunctionCall*`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

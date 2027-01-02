@@ -5,10 +5,10 @@
 use crate::types::TickType;
 
 /// Maximum number of stream/message buffers in the static kernel arena.
-pub const MAX_STREAM_BUFFERS: usize = 8;
+pub const MAX_STREAM_BUFFERS: usize = crate::config::MAX_STREAM_BUFFERS;
 
 /// Inline byte storage budget per stream/message buffer slot.
-pub const MAX_STREAM_BYTES: usize = 256;
+pub const MAX_STREAM_BYTES: usize = crate::config::MAX_STREAM_BYTES;
 
 /// Size of the message-length prefix for `MessageBuffer` (`uint32_t`).
 pub const MESSAGE_LENGTH_BYTES: usize = 4;

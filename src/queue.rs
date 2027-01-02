@@ -8,10 +8,10 @@ use crate::list::IndexList;
 use crate::types::TickType;
 
 /// Maximum number of queues/semaphores/mutexes in the static kernel arena.
-pub const MAX_QUEUES: usize = 16;
+pub const MAX_QUEUES: usize = crate::config::MAX_QUEUES;
 
 /// Inline byte storage budget per queue slot (`uxQueueLength * uxItemSize`).
-pub const MAX_QUEUE_BYTES: usize = 256;
+pub const MAX_QUEUE_BYTES: usize = crate::config::MAX_QUEUE_BYTES;
 
 /// Queue / semaphore / mutex variant matching `FreeRTOS` `queueQUEUE_TYPE_*`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 /// Maximum number of tasks supported by the static kernel arena.
-pub const MAX_TASKS: usize = 64;
+pub const MAX_TASKS: usize = crate::config::MAX_TASKS;
 
 /// Maximum number of distinct task priorities (`0..MAX_PRIORITIES`, highest = `31`).
 pub const MAX_PRIORITIES: usize = 32;

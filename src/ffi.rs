@@ -365,6 +365,7 @@ fn timer_handle_to_gen(h: TimerHandle) -> Option<GenHandle> {
 
 extern "C" fn timer_service_entry(_arg: *mut c_void) {
     loop {
+        let _ = KERNEL.lock().process_timer_commands();
         let pended = KERNEL.lock().pop_pended_call();
         if let Some(call) = pended {
             if call.callback_addr != 0 {
@@ -1003,7 +1004,7 @@ pub unsafe extern "C" fn xTimerStop(x_timer: TimerHandle, _x_ticks_to_wait: Tick
     let Some(h) = timer_handle_to_gen(x_timer) else {
         return PD_FALSE;
     };
-    if KERNEL.lock().stop_timer(h).is_ok() {
+    if KERNEL.lock().stop_timer_async_or_sync(h).is_ok() {
         PD_TRUE
     } else {
         PD_FALSE

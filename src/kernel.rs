@@ -14,7 +14,10 @@ use crate::event_groups::{
 use crate::list::{IndexList, ListId, ListNode, MAX_PRIORITIES, MAX_TASKS};
 use crate::queue::{QueueKind, QueueOutcome, QueueSlot, MAX_QUEUES, MAX_QUEUE_BYTES};
 use crate::stream_buffer::{StreamBufferSlot, StreamOutcome, MAX_STREAM_BUFFERS, MAX_STREAM_BYTES};
-use crate::timers::{PendedFunctionCall, TimerSlot, MAX_PENDED_CALLS, MAX_TIMERS};
+use crate::timers::{
+    PendedFunctionCall, TimerCommand, TimerCommandKind, TimerSlot, MAX_PENDED_CALLS, MAX_TIMERS,
+    MAX_TIMER_COMMANDS,
+};
 use crate::types::{EventBits, TickType};
 
 /// Maximum 21-bit generation value before wrapping back to `1`.
@@ -276,6 +279,10 @@ pub struct KernelState {
     pended_head: usize,
     pended_tail: usize,
     pended_len: usize,
+    timer_cmds: [Option<TimerCommand>; MAX_TIMER_COMMANDS],
+    timer_cmd_head: usize,
+    timer_cmd_tail: usize,
+    timer_cmd_len: usize,
     critical_nesting: u32,
 }
 
@@ -311,6 +318,10 @@ impl KernelState {
             pended_head: 0,
             pended_tail: 0,
             pended_len: 0,
+            timer_cmds: [None; MAX_TIMER_COMMANDS],
+            timer_cmd_head: 0,
+            timer_cmd_tail: 0,
+            timer_cmd_len: 0,
             critical_nesting: 0,
         }
     }
@@ -1707,6 +1718,65 @@ impl KernelState {
         self.pended_head = self.pended_head.saturating_add(1) % MAX_PENDED_CALLS;
         self.pended_len = self.pended_len.saturating_sub(1);
         call
+    }
+
+    /// Enqueues an asynchronous `Stop` command for the `Tmr Svc` daemon queue.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidHandle`] if `handle` is invalid/stale, or
+    /// [`KernelError::QueueFull`] if the timer command queue is full.
+    pub fn enqueue_timer_stop(&mut self, handle: GenHandle) -> Result<bool, KernelError> {
+        let _ = self.resolve_timer(handle)?;
+        if self.timer_cmd_len >= MAX_TIMER_COMMANDS {
+            return Err(KernelError::QueueFull);
+        }
+        if let Some(slot) = self.timer_cmds.get_mut(self.timer_cmd_tail) {
+            *slot = Some(TimerCommand {
+                kind: TimerCommandKind::Stop,
+                handle_raw: handle.to_raw_u32(),
+            });
+        }
+        self.timer_cmd_tail = self.timer_cmd_tail.saturating_add(1) % MAX_TIMER_COMMANDS;
+        self.timer_cmd_len = self.timer_cmd_len.saturating_add(1);
+        Ok(self.wake_timer_service_task())
+    }
+
+    /// Stops a timer asynchronously via `Tmr Svc` when the daemon is registered and
+    /// the caller is not the daemon itself; otherwise stops synchronously.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidHandle`] or [`KernelError::QueueFull`].
+    pub fn stop_timer_async_or_sync(&mut self, handle: GenHandle) -> Result<(), KernelError> {
+        if self.timer_service_task.is_some() && !self.is_current_task_timer_daemon() {
+            let _ = self.enqueue_timer_stop(handle)?;
+            Ok(())
+        } else {
+            self.stop_timer(handle)
+        }
+    }
+
+    /// Drains all pending asynchronous timer commands in `Tmr Svc` daemon context.
+    pub fn process_timer_commands(&mut self) -> usize {
+        let mut processed: usize = 0;
+        while self.timer_cmd_len > 0 {
+            let cmd = self
+                .timer_cmds
+                .get_mut(self.timer_cmd_head)
+                .and_then(Option::take);
+            self.timer_cmd_head = self.timer_cmd_head.saturating_add(1) % MAX_TIMER_COMMANDS;
+            self.timer_cmd_len = self.timer_cmd_len.saturating_sub(1);
+            if let Some(c) = cmd {
+                match c.kind {
+                    TimerCommandKind::Stop => {
+                        if let Ok(h) = GenHandle::from_raw_u32(c.handle_raw) {
+                            let _ = self.stop_timer(h);
+                        }
+                    }
+                }
+                processed = processed.saturating_add(1);
+            }
+        }
+        processed
     }
 
     /// Returns the current bits of event group `handle`.
@@ -3485,6 +3555,40 @@ mod tests {
         );
         assert_eq!(
             GenHandle::from_raw_u32((7 << 29) | (1 << 8) | 1),
+            Err(KernelError::InvalidHandle)
+        );
+    }
+
+    #[test]
+    fn xtimer_stop_queues_async_when_daemon_registered_and_drains_on_service() {
+        let mut k = KernelState::new();
+        let daemon = k.create_task(b"Tmr Svc", 4, 0, 0, 0, 0).expect("daemon");
+        let worker = k.create_task(b"worker", 5, 0, 0, 0, 0).expect("worker");
+        k.register_timer_service_task(daemon)
+            .expect("register daemon");
+        assert_eq!(k.select_next_task(), Some(worker));
+
+        let timer = k.create_timer(10, false, 0, 0).expect("timer");
+        k.start_timer(timer).expect("start timer");
+        assert!(k.timers[timer.slot()].active);
+
+        // From non-daemon task, stop is queued asynchronously until Tmr Svc drains it.
+        k.stop_timer_async_or_sync(timer)
+            .expect("enqueue async stop");
+        assert!(
+            k.timers[timer.slot()].active,
+            "must remain active before Tmr Svc runs"
+        );
+        assert_eq!(k.process_timer_commands(), 1);
+        assert!(
+            !k.timers[timer.slot()].active,
+            "must stop once Tmr Svc drains command"
+        );
+
+        // Stale timer handle is rejected immediately on enqueue.
+        k.delete_timer(timer).expect("delete timer");
+        assert_eq!(
+            k.stop_timer_async_or_sync(timer),
             Err(KernelError::InvalidHandle)
         );
     }

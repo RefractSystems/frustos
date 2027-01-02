@@ -9,8 +9,8 @@
 #[cfg(not(kani))]
 use crate::list::MAX_TASKS;
 
-/// 12 KiB total heap (`1536 * 8` bytes).
-pub const HEAP_U64_WORDS: usize = 1536;
+/// Default 12 KiB total heap (`1536 * 8` bytes), overridable via `FREERTOS_RS_HEAP_U64_WORDS`.
+pub const HEAP_U64_WORDS: usize = crate::config::HEAP_U64_WORDS;
 
 // Keep `coalesce()` within `verify_heap_alloc_free_no_overlap_and_bounds`'s `unwind(6)` bound.
 #[cfg(kani)]
