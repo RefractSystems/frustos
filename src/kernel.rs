@@ -18,7 +18,16 @@ use crate::timers::{PendedFunctionCall, TimerSlot, MAX_PENDED_CALLS, MAX_TIMERS}
 use crate::types::{EventBits, TickType};
 
 /// Maximum 24-bit generation value before wrapping back to `1`.
-const MAX_GENERATION: u32 = 0x00FF_FFFF;
+pub(crate) const MAX_GENERATION: u32 = 0x00FF_FFFF;
+
+/// Advances a 24-bit generation counter, wrapping from [`MAX_GENERATION`] back to `1`.
+pub(crate) const fn next_generation(current: u32) -> u32 {
+    if current >= MAX_GENERATION {
+        1
+    } else {
+        current.saturating_add(1)
+    }
+}
 
 /// Canary word written at the bottom of each task stack for pre-switch overflow detection.
 pub const STACK_CANARY: u32 = 0xDEAD_BEEF;
@@ -355,14 +364,9 @@ impl KernelState {
         self.unlink_current_list(slot);
         self.clear_stream_waiter(slot);
         if let Some(tcb) = self.tasks.get_mut(slot) {
-            let next_gen = if tcb.generation >= MAX_GENERATION {
-                1
-            } else {
-                tcb.generation.saturating_add(1)
-            };
             tcb.occupied = false;
             tcb.state = TaskState::Free;
-            tcb.generation = next_gen;
+            tcb.generation = next_generation(tcb.generation);
         }
 
         if self.current_task == Some(slot) {
@@ -1381,7 +1385,7 @@ impl KernelState {
         }
         if let Some(q) = self.queues.get_mut(q_slot) {
             q.occupied = false;
-            q.generation = q.generation.wrapping_add(1).max(1);
+            q.generation = next_generation(q.generation);
             q.len = 0;
             q.mutex_holder = None;
             q.recursive_count = 0;
@@ -1798,7 +1802,7 @@ impl KernelState {
             .ok_or(KernelError::InvalidHandle)?;
         t.occupied = false;
         t.active = false;
-        t.generation = t.generation.wrapping_add(1).max(1);
+        t.generation = next_generation(t.generation);
         Ok(())
     }
 
@@ -1891,7 +1895,7 @@ impl KernelState {
         self.current_task
     }
 
-    fn resolve_event_group(&self, handle: GenHandle) -> Result<(usize, u16), KernelError> {
+    fn resolve_event_group(&self, handle: GenHandle) -> Result<(usize, u32), KernelError> {
         let slot = handle.slot();
         let entry = self
             .event_groups
@@ -1900,7 +1904,7 @@ impl KernelState {
         if !entry.active {
             return Err(KernelError::StaleHandle);
         }
-        if u32::from(entry.generation) != handle.generation() {
+        if entry.generation != handle.generation() {
             return Err(KernelError::StaleHandle);
         }
         Ok((slot, entry.generation))
@@ -1913,11 +1917,11 @@ impl KernelState {
     pub fn create_event_group(&mut self) -> Result<GenHandle, KernelError> {
         for (slot, entry) in self.event_groups.iter_mut().enumerate() {
             if !entry.active {
-                let generation = entry.generation.wrapping_add(1).max(1);
+                let generation = next_generation(entry.generation);
                 entry.active = true;
                 entry.generation = generation;
                 entry.bits = 0;
-                return GenHandle::pack(slot, u32::from(generation)).ok_or(KernelError::ArenaFull);
+                return GenHandle::pack(slot, generation).ok_or(KernelError::ArenaFull);
             }
         }
         Err(KernelError::ArenaFull)
@@ -1926,7 +1930,7 @@ impl KernelState {
     fn wake_event_waiters(
         &mut self,
         slot: usize,
-        generation: u16,
+        generation: u32,
         snapshot_bits: EventBits,
     ) -> EventBits {
         let mut bits_to_clear: EventBits = 0;
@@ -2119,7 +2123,7 @@ impl KernelState {
     fn block_current_for_event(
         &mut self,
         group_slot: usize,
-        group_gen: u16,
+        group_gen: u32,
         wait_bits: EventBits,
         wait_for_all: bool,
         clear_on_exit: bool,
@@ -2398,7 +2402,7 @@ impl KernelState {
         }
         if let Some(sb) = self.stream_buffers.get_mut(slot) {
             sb.occupied = false;
-            sb.generation = sb.generation.wrapping_add(1).max(1);
+            sb.generation = next_generation(sb.generation);
             sb.len = 0;
             sb.wait_send = None;
             sb.wait_recv = None;
@@ -3320,5 +3324,60 @@ mod tests {
 
         tier1_blocking_queue_and_mutex(&mut k, t1, t2);
         tier1_timers_notify_event_and_stream(&mut k, t1);
+    }
+
+    #[test]
+    fn generation_counters_wrap_at_max_generation_without_bricking_slots() {
+        assert_eq!(next_generation(0), 1);
+        assert_eq!(next_generation(MAX_GENERATION - 1), MAX_GENERATION);
+        assert_eq!(next_generation(MAX_GENERATION), 1);
+        assert_eq!(next_generation(MAX_GENERATION + 10), 1);
+
+        let mut k = KernelState::new();
+        k.queues[0].generation = MAX_GENERATION;
+        let q = k
+            .create_queue(1, 4)
+            .expect("create queue at MAX_GENERATION");
+        assert_eq!(q.generation(), MAX_GENERATION);
+        k.delete_queue(q).expect("delete queue wraps to 1");
+        let q2 = k.create_queue(1, 4).expect("recreate queue after wrap");
+        assert_eq!(q2.generation(), 1);
+        assert_eq!(k.delete_queue(q), Err(KernelError::StaleHandle));
+
+        k.timers[0].generation = MAX_GENERATION;
+        let t = k
+            .create_timer(1, false, 0, 0)
+            .expect("create timer at MAX_GENERATION");
+        assert_eq!(t.generation(), MAX_GENERATION);
+        k.delete_timer(t).expect("delete timer wraps to 1");
+        let t2 = k
+            .create_timer(1, false, 0, 0)
+            .expect("recreate timer after wrap");
+        assert_eq!(t2.generation(), 1);
+        assert_eq!(k.delete_timer(t), Err(KernelError::InvalidHandle));
+
+        k.event_groups[0].generation = MAX_GENERATION - 1;
+        let eg = k
+            .create_event_group()
+            .expect("create event group at MAX_GENERATION");
+        assert_eq!(eg.generation(), MAX_GENERATION);
+        k.delete_event_group(eg).expect("delete event group");
+        let eg2 = k
+            .create_event_group()
+            .expect("recreate event group wraps to 1");
+        assert_eq!(eg2.generation(), 1);
+
+        k.stream_buffers[0].generation = MAX_GENERATION;
+        let sb = k
+            .create_stream_buffer(4, 1, false)
+            .expect("create stream buffer at MAX_GENERATION");
+        assert_eq!(sb.generation(), MAX_GENERATION);
+        k.delete_stream_buffer(sb)
+            .expect("delete stream buffer wraps to 1");
+        let sb2 = k
+            .create_stream_buffer(4, 1, false)
+            .expect("recreate stream buffer after wrap");
+        assert_eq!(sb2.generation(), 1);
+        assert_eq!(k.delete_stream_buffer(sb), Err(KernelError::StaleHandle));
     }
 }

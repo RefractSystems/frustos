@@ -2,9 +2,6 @@
 
 An open-source, `#![no_std]` Rust implementation of the FreeRTOS kernel with **1:1 C-ABI parity** (`libfreertos_rs.a`) for ARM Cortex-M4 (`thumbv7em-none-eabihf`, e.g. Nordic nRF52840) and RISC-V RV32IMAC (`riscv32imac-unknown-none-elf`, e.g. Espressif ESP32-C6).
 
-> **4-MCU Gateway Stale-Handle ABA Demo (`tests/stm32g474_aba_guest.c`)** — inspect the exact FreeRTOS C vs. FRustOS runs in your browser (no login):
-> [FreeRTOS C (`heap_4.c`)](https://virtmcu.com/advisories/frustos-gateway-aba) · [FRustOS (`libfreertos_rs.a`, 0 C lines changed)](https://virtmcu.com/advisories/frustos-gateway-aba?variant=patched) · [Safety-Claim Matrix (`SAFETY_MATRIX.md`)](SAFETY_MATRIX.md)
-
 ## Why `freertos-rs`?
 
 * **Drop-in C-ABI compatibility**: Link unmodified C FreeRTOS applications and vendor HALs against `libfreertos_rs.a` using standard `FreeRTOS.h`, `task.h`, `queue.h`, and `semphr.h`.
@@ -183,7 +180,7 @@ All core kernel logic is `#![forbid(unsafe_code)]`; `unsafe` is isolated to the 
   * `verify_index_list_push_remove_bounded` — intrusive `IndexList` FIFO ordering without pointer aliasing.
   * `verify_ffi_pointer_helpers_null_safe` — `write_out_ptr` and `cstr_bytes` safely handle null pointers without UB.
 * **Verus (`verus/kernel_invariants.rs`):**
-  * Unbounded `nat` deductive proofs for handle packing (`lemma_handle_roundtrip`), ring-buffer push/pop preservation (`lemma_ring_push_preserves_invariant`, `lemma_ring_pop_preserves_invariant`), and heap block-split word conservation (`lemma_heap_split_conserves_words`).
+  * Unbounded `nat` deductive proofs for handle packing (`lemma_handle_roundtrip`) and ring-buffer push/pop preservation (`lemma_ring_push_preserves_invariant`, `lemma_ring_pop_preserves_invariant`).
 
 ---
 

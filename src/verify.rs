@@ -157,4 +157,84 @@ mod kani_proofs {
         kani::assert(out[0] == b0 && out[1] == b1, "payload preserved");
         kani::assert(sb.is_empty(), "buffer drained");
     }
+
+    #[kani::proof]
+    fn verify_next_generation_never_aliases_or_zeros() {
+        use crate::kernel::{next_generation, MAX_GENERATION};
+        let current: u32 = kani::any();
+        kani::assume(current >= 1 && current <= MAX_GENERATION);
+        let next = next_generation(current);
+        kani::assert(
+            next >= 1 && next <= MAX_GENERATION,
+            "next generation stays in valid non-zero 24-bit range",
+        );
+        kani::assert(
+            next != current,
+            "single delete/recreate must never reuse the previous generation",
+        );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn verify_task_aba_stale_handle_rejected() {
+        use crate::kernel::{KernelError, KernelState};
+        let mut k = KernelState::new();
+        let prio1: u8 = kani::any();
+        let prio2: u8 = kani::any();
+        kani::assume(prio1 <= 7 && prio2 <= 7);
+
+        let h1 = k.create_task(b"a", prio1, 0, 0, 0, 0).expect("create h1");
+        k.delete_task(Some(h1)).expect("delete h1");
+        let h2 = k.create_task(b"b", prio2, 0, 0, 0, 0).expect("create h2");
+
+        kani::assert(h1.slot() == h2.slot(), "slot reused");
+        kani::assert(h1 != h2, "reused slot gets distinct handle");
+        kani::assert(
+            k.resolve_task(h1) == Err(KernelError::StaleHandle),
+            "stale task handle rejected by resolve_task",
+        );
+        kani::assert(
+            k.notify_task(h1, 0, 2, None) == Err(KernelError::StaleHandle),
+            "stale task handle rejected by notify_task",
+        );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn verify_object_aba_stale_handles_rejected() {
+        use crate::kernel::KernelState;
+        let mut k = KernelState::new();
+
+        let q1 = k.create_queue(1, 2).expect("q1");
+        k.delete_queue(q1).expect("del q1");
+        let q2 = k.create_queue(1, 2).expect("q2");
+        kani::assert(
+            q1 != q2 && k.delete_queue(q1).is_err(),
+            "stale queue rejected",
+        );
+
+        let t1 = k.create_timer(1, false, 0, 0).expect("t1");
+        k.delete_timer(t1).expect("del t1");
+        let t2 = k.create_timer(1, false, 0, 0).expect("t2");
+        kani::assert(
+            t1 != t2 && k.delete_timer(t1).is_err(),
+            "stale timer rejected",
+        );
+
+        let eg1 = k.create_event_group().expect("eg1");
+        k.delete_event_group(eg1).expect("del eg1");
+        let eg2 = k.create_event_group().expect("eg2");
+        kani::assert(
+            eg1 != eg2 && k.delete_event_group(eg1).is_err(),
+            "stale event group rejected",
+        );
+
+        let sb1 = k.create_stream_buffer(4, 1, false).expect("sb1");
+        k.delete_stream_buffer(sb1).expect("del sb1");
+        let sb2 = k.create_stream_buffer(4, 1, false).expect("sb2");
+        kani::assert(
+            sb1 != sb2 && k.delete_stream_buffer(sb1).is_err(),
+            "stale stream buffer rejected",
+        );
+    }
 }

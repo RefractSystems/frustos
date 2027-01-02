@@ -16,7 +16,7 @@ pub enum EventWaitOutcome {
 #[derive(Copy, Clone, Debug)]
 pub struct EventGroupEntry {
     pub active: bool,
-    pub generation: u16,
+    pub generation: u32,
     pub bits: EventBits,
 }
 
@@ -36,7 +36,7 @@ impl EventGroupEntry {
 #[derive(Copy, Clone, Debug)]
 pub struct EventWaiter {
     pub group_slot: usize,
-    pub group_gen: u16,
+    pub group_gen: u32,
     pub wait_bits: EventBits,
     pub wait_for_all: bool,
     pub clear_on_exit: bool,

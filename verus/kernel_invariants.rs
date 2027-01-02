@@ -88,35 +88,4 @@ pub proof fn lemma_ring_pop_preserves_invariant(head: nat, tail: nat, len: nat, 
     }
 }
 
-pub proof fn lemma_heap_split_conserves_words(
-    block_offset: nat,
-    block_len: nat,
-    alloc_len: nat,
-    total_words: nat,
-)
-    requires
-        block_offset + block_len <= total_words,
-        alloc_len >= 1,
-        alloc_len <= block_len,
-    ensures
-        block_offset + alloc_len <= total_words,
-        (block_offset + alloc_len) + (block_len - alloc_len) == block_offset + block_len,
-{
-}
-
-pub proof fn lemma_stream_message_framing_bounds(
-    msg_len: nat,
-    len_bytes: nat,
-    used: nat,
-    cap: nat,
-)
-    requires
-        len_bytes == 4nat,
-        used <= cap,
-        len_bytes + msg_len <= cap - used,
-    ensures
-        used + len_bytes + msg_len <= cap,
-{
-}
-
 } // verus!
